@@ -43,6 +43,9 @@ pub struct Release {
     pub url: String,
     /// Bytes, for the progress bar.
     pub size: u64,
+    /// SHA-256 of the zip, hex. Missing from feeds written before 1.2.3.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// Dotted numbers compared in order: "0.10.0" is newer than "0.9.1".
@@ -164,6 +167,17 @@ async fn install(r: Release, percent: Arc<AtomicU64>) -> anyhow::Result<(PathBuf
             status.success(),
             "Downloading the update failed. Check your internet connection"
         );
+        if let Some(want) = &r.sha256 {
+            let got = run(
+                "/usr/bin/shasum",
+                [OsStr::new("-a"), OsStr::new("256"), zip.as_os_str()],
+            )
+            .await?;
+            ensure!(
+                got.split_whitespace().next() == Some(want.to_lowercase().as_str()),
+                "The download doesn't match its checksum"
+            );
+        }
         run(
             "/usr/bin/ditto",
             [
