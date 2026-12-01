@@ -409,10 +409,10 @@ fn field(name: &str, h: Option<&ManagedTorrent>, r: &Row, hash: &str, dir: &Path
         "isFinished" => json!(r.state == St::Paused && r.finished()),
         "isStalled" => json!(false),
         "labels" => json!([]),
-        "magnetLink" => json!(format!(
-            "magnet:?xt=urn:btih:{}&dn={}",
+        "magnetLink" => json!(crate::format::magnet_link(
             hash,
-            url::form_urlencoded::byte_serialize(r.name.as_bytes()).collect::<String>()
+            &r.name,
+            &h.map(crate::engine::trackers).unwrap_or_default()
         )),
         "files" | "fileStats" | "wanted" | "priorities" | "trackers" if h.is_none() => json!([]),
         "files" | "fileStats" | "wanted" | "priorities" => {

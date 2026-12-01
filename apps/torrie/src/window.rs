@@ -11,9 +11,10 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::{
-    AnyWindowHandle, App, ClickEvent, Context, Div, ExternalPaths, FocusHandle, FontWeight,
-    MouseButton, PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, Stateful,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px, relative, uniform_list,
+    AnyWindowHandle, App, ClickEvent, ClipboardItem, Context, Div, ExternalPaths, FocusHandle,
+    FontWeight, MouseButton, PathPromptOptions, PromptLevel, ScrollStrategy, SharedString,
+    Stateful, UniformListScrollHandle, Window, actions, div, prelude::*, px, relative,
+    uniform_list,
 };
 use librqbit::AddTorrent;
 use serde_json::{Value, json};
@@ -35,6 +36,7 @@ actions!(
         RemoveAndDeleteData,
         VerifyLocalData,
         AskForMorePeers,
+        CopyMagnetLink,
         ToggleInspector,
         SelectNext,
         SelectPrev,
@@ -674,6 +676,12 @@ impl MainWindow {
     fn ask_for_more_peers(&mut self, _: &AskForMorePeers, _: &mut Window, _: &mut Context<Self>) {
         if let Some(r) = self.selected_row().filter(|r| can_reannounce(r)) {
             self.engine.reannounce(r.id);
+        }
+    }
+
+    fn copy_magnet_link(&mut self, _: &CopyMagnetLink, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = self.selected.and_then(|id| self.engine.magnet(id)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(link));
         }
     }
 
@@ -1404,7 +1412,10 @@ impl MainWindow {
                                 }),
                             ),
                         )
-                    }),
+                    })
+                    .child(button("magnet", "Copy Magnet Link", t, false).on_click(
+                        cx.listener(|this, _, w, cx| this.copy_magnet_link(&CopyMagnetLink, w, cx)),
+                    )),
             )
     }
 
@@ -1874,6 +1885,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::remove_and_delete_data))
             .on_action(cx.listener(Self::verify_local_data))
             .on_action(cx.listener(Self::ask_for_more_peers))
+            .on_action(cx.listener(Self::copy_magnet_link))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_selection(1, cx)))

@@ -1007,6 +1007,17 @@ impl Engine {
         });
     }
 
+    /// The magnet link for a torrent, with its trackers.
+    pub fn magnet(&self, id: usize) -> Option<String> {
+        let h = self.session.get(TorrentIdOrHash::Id(id))?;
+        let name = h.name().unwrap_or_default();
+        Some(crate::format::magnet_link(
+            &h.info_hash().as_string(),
+            &name,
+            &trackers(&h),
+        ))
+    }
+
     pub fn details(&self, id: usize) -> Option<Details> {
         let h = self.session.get(TorrentIdOrHash::Id(id))?;
         // The piece bitfield is only public through the HTTP-API wrapper, which is just a session handle.
@@ -1153,8 +1164,6 @@ fn details(h: &ManagedTorrent, haves: Vec<bool>) -> Details {
             })
             .collect()
     });
-    let mut trackers: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
-    trackers.sort();
     Details {
         info_hash: h.info_hash().as_string(),
         folder: h.output_folder().to_owned(),
@@ -1162,9 +1171,16 @@ fn details(h: &ManagedTorrent, haves: Vec<bool>) -> Details {
         piece_len,
         files,
         peers,
-        trackers,
+        trackers: trackers(h),
         haves,
     }
+}
+
+/// A torrent's tracker URLs, sorted.
+pub fn trackers(h: &ManagedTorrent) -> Vec<String> {
+    let mut trackers: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
+    trackers.sort();
+    trackers
 }
 
 fn options(s: &Settings, port: u16) -> SessionOptions {

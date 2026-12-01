@@ -131,6 +131,7 @@ fn set_menus(cx: &mut App) {
                 MenuItem::action("Pause / Resume", TogglePause),
                 MenuItem::action("Verify Local Data", VerifyLocalData),
                 MenuItem::action("Ask for More Peers", AskForMorePeers),
+                MenuItem::action("Copy Magnet Link", CopyMagnetLink),
                 MenuItem::separator(),
                 MenuItem::action("Remove", Remove),
                 MenuItem::action("Remove and Delete Data…", RemoveAndDeleteData),

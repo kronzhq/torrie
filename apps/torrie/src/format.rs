@@ -172,6 +172,16 @@ pub fn fmt_eta(secs: u64) -> String {
     }
 }
 
+/// `magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>…`
+pub fn magnet_link(hash: &str, name: &str, trackers: &[String]) -> String {
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let mut link = format!("magnet:?xt=urn:btih:{hash}&dn={}", enc(name));
+    for t in trackers {
+        link += &format!("&tr={}", enc(t));
+    }
+    link
+}
+
 /// Truncates instead of rounding so a transfer never shows 100% before it's done.
 pub fn pct(fraction: f32) -> String {
     format!("{:.2}%", (fraction as f64 * 10000.0).floor() / 100.0)
@@ -333,6 +343,18 @@ mod tests {
         let r = Row::pending(usize::MAX, "ubuntu.iso");
         assert_eq!(progress_line(&r), "Size unknown");
         assert!(r.active());
+    }
+
+    #[test]
+    fn magnet() {
+        assert_eq!(
+            magnet_link("ab12", "a b&c", &["udp://t.org:80/announce".into()]),
+            "magnet:?xt=urn:btih:ab12&dn=a+b%26c&tr=udp%3A%2F%2Ft.org%3A80%2Fannounce"
+        );
+        assert_eq!(
+            magnet_link("ab12", "x", &[]),
+            "magnet:?xt=urn:btih:ab12&dn=x"
+        );
     }
 
     #[test]
