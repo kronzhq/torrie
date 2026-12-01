@@ -24,7 +24,7 @@ use tokio::{runtime::Runtime, sync::Notify};
 
 use crate::{
     format::{Row, State},
-    plugins,
+    fsm, plugins,
 };
 
 // Every retry waits twice as long as the one before (see `backoff`), up to its cap.
@@ -36,7 +36,8 @@ const METADATA_CAP: Duration = Duration::from_secs(16 * 60);
 /// `STALL_CAP`; any progress starts it over. Torrents with no seeders at all thus settle at one kick an hour.
 const STALL: Duration = Duration::from_secs(180);
 const STALL_CAP: Duration = Duration::from_secs(3600);
-/// Stalled downloads kicked per 15 s pass at most; kicks hold the lock that pausing by hand waits on.
+/// Stalled downloads kicked per 15 s pass at most, so a mass stall works through over a few passes instead of
+/// refreshing everything at once.
 const KICKS_PER_PASS: usize = 8;
 /// An errored torrent is retried after 1, 2, 4… minutes, at most `RETRY_MAX` times, then left for the user.
 const RETRY_FIRST: Duration = Duration::from_secs(60);
@@ -244,12 +245,8 @@ impl Settings {
 
     fn save(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(config_dir())?;
-        std::fs::write(Self::path(), serde_json::to_vec_pretty(self)?)?;
         // It holds the remote control password.
-        std::fs::set_permissions(
-            Self::path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )?;
+        write_atomic(&Self::path(), &serde_json::to_vec_pretty(self)?, true)?;
         Ok(())
     }
 
@@ -265,8 +262,17 @@ impl Settings {
         )
     }
 
-    /// Clamps every value to a sane range; all writers (Settings window, RPC, hand edits) go through it.
+    /// Clamps every value to a sane range and resets relative folders; all writers (Settings window, RPC,
+    /// hand edits) go through it.
     pub fn sanitize(&mut self) {
+        // Relative folders would resolve against wherever Torrie was launched from.
+        let downloads = home().join("Downloads");
+        if !self.download_dir.is_absolute() {
+            self.download_dir = downloads.clone();
+        }
+        if !self.watch_dir.is_absolute() {
+            self.watch_dir = downloads;
+        }
         let kbps = |k: &mut u32| *k = (*k).clamp(1, 1_000_000);
         for k in [
             &mut self.speed_limit_down_kbps,
@@ -370,6 +376,9 @@ pub struct Pending {
     next: Instant,
     /// Cuts the current wait short with a fresh lookup ("Retry Now").
     retry_now: Arc<Notify>,
+    /// Set once the metadata is in and the task is adding the torrent. From then on it's never aborted:
+    /// `remove` just unlists it and the task undoes its add.
+    starting: bool,
 }
 
 /// A torrent whose metadata has arrived, waiting for the user to pick a folder and files before it starts.
@@ -411,11 +420,242 @@ type Retries = Arc<Mutex<HashMap<usize, Retry>>>;
 /// Per download: bytes last seen, since when, and kicks since it last made progress.
 type Stalls = Arc<Mutex<HashMap<usize, (u64, Instant, u32)>>>;
 
-/// Torrents mid-[`kick`], and the lock that keeps kicks and pauses by hand from interleaving.
-#[derive(Default)]
-struct Kicks {
-    ids: Mutex<HashSet<usize>>,
-    serial: tokio::sync::Mutex<()>,
+/// Every torrent's [`fsm::Slot`], by id. Only ever locked briefly on its own: never while locking another engine
+/// mutex or awaiting. Elsewhere the lock order is `verifying`, `pending`, then the rest (see [`Engine::rows`]).
+type Slots = Arc<Mutex<HashMap<usize, fsm::Slot>>>;
+
+/// A torrent between its removal and re-add by a re-check or move: it keeps its row, its id and its queue place.
+struct Reloading {
+    name: String,
+    hash: String,
+}
+
+/// Runs every change to a torrent through its [`fsm::Slot`], one at a time. Cheap to clone; `watch` and `unstick`
+/// hold one too.
+#[derive(Clone)]
+struct Ops {
+    rt: tokio::runtime::Handle,
+    session: Arc<Session>,
+    slots: Slots,
+    verifying: Arc<Mutex<HashMap<usize, Reloading>>>,
+    retries: Retries,
+    settings: Arc<Mutex<Settings>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    changed: Arc<Notify>,
+}
+
+impl Ops {
+    /// Hands `cmd` to torrent `id`'s state machine; runs it now if nothing else is.
+    fn submit(&self, id: usize, cmd: fsm::Cmd) -> fsm::Decision {
+        let decision = {
+            let mut slots = self.slots.lock().unwrap();
+            slots.entry(id).or_default().submit(cmd.clone())
+        };
+        if decision == fsm::Decision::Run {
+            self.rt.spawn(self.clone().drive(id, cmd));
+        }
+        decision
+    }
+
+    /// Runs `cmd`, then whatever waited behind it, until the slot is idle.
+    async fn drive(self, id: usize, mut cmd: fsm::Cmd) {
+        loop {
+            let removed = match self.exec(id, &cmd).await {
+                Ok(removed) => removed,
+                Err(e) => {
+                    eprintln!("Torrie: {e:#}");
+                    // Torrie's own wishes come round again; only the user's need saying.
+                    if matches!(
+                        cmd,
+                        fsm::Cmd::Pause(fsm::Source::User)
+                            | fsm::Cmd::Resume(fsm::Source::User)
+                            | fsm::Cmd::Reload(_)
+                            | fsm::Cmd::Remove { .. }
+                    ) {
+                        report(&self.errors, format!("{e:#}"));
+                    }
+                    false
+                }
+            };
+            self.changed.notify_one();
+            let next = {
+                let mut slots = self.slots.lock().unwrap();
+                let Some(slot) = slots.get_mut(&id) else {
+                    debug_assert!(false, "no slot for torrent {id}");
+                    break;
+                };
+                let next = slot.finish(removed);
+                // A removal ends the slot: the torrent has left the session, so nothing more is coming for it.
+                if slot.idle() || slot.phase == fsm::Phase::Gone {
+                    slots.remove(&id);
+                }
+                next
+            };
+            match next {
+                Some(next) => cmd = next,
+                None => break,
+            }
+        }
+    }
+
+    /// One command. `Ok(true)` once the torrent is removed (or already gone, for a removal).
+    async fn exec(&self, id: usize, cmd: &fsm::Cmd) -> anyhow::Result<bool> {
+        match cmd {
+            fsm::Cmd::Pause(src) | fsm::Cmd::Resume(src) => {
+                let paused = matches!(cmd, fsm::Cmd::Pause(_));
+                let Some(handle) = self.session.get(TorrentIdOrHash::Id(id)) else {
+                    if *src == fsm::Source::User {
+                        anyhow::bail!("torrent not found");
+                    }
+                    return Ok(false);
+                };
+                // Already there (a click on a row that hadn't refreshed yet, a remote's "start all"):
+                // librqbit would fail with "already paused" / "already live".
+                let running = !handle.is_paused()
+                    && !matches!(handle.stats().state, TorrentStatsState::Error);
+                let ran = match (paused, running) {
+                    (true, true) => {
+                        self.session.pause(&handle).await?;
+                        true
+                    }
+                    (false, false) => {
+                        self.session.unpause(&handle).await?;
+                        true
+                    }
+                    _ => false,
+                };
+                if ran && paused && *src == fsm::Source::Ratio {
+                    let s = self.settings.lock().unwrap().clone();
+                    plugins::run(plugins::DONE_SEEDING, id, &handle, &s);
+                }
+                Ok(false)
+            }
+            // Pause and resume: drops dead connections and asks trackers and the DHT for fresh peers. While it
+            // runs the slot is `Busy(Kick)`, so its moment paused neither shows nor counts as paused by the user.
+            fsm::Cmd::Kick => {
+                let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) else {
+                    return Ok(false);
+                };
+                if self.session.pause(&h).await.is_ok()
+                    && let Err(e) = self.session.unpause(&h).await
+                {
+                    eprintln!("Torrie: resuming after a peer refresh: {e:#}");
+                }
+                Ok(false)
+            }
+            fsm::Cmd::Reload(to) => self.reload(id, to).await,
+            fsm::Cmd::Remove { delete_files } => {
+                let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) else {
+                    return Ok(true);
+                };
+                self.session
+                    .delete(TorrentIdOrHash::Id(id), *delete_files)
+                    .await?;
+                UPLOADED.lock().unwrap().remove(&h.info_hash().as_string());
+                unqueue(&h.info_hash().as_string());
+                Ok(true)
+            }
+        }
+    }
+
+    /// librqbit only re-hashes a torrent it adds without saved progress, and can't change a torrent's folder, so
+    /// this removes it (keeping files; saved progress is dropped with it) and re-adds it under the same id with the
+    /// same files, trackers and paused state, in its folder or, moving its data first, in `to`.
+    async fn reload(&self, id: usize, to: &Option<(PathBuf, bool)>) -> anyhow::Result<bool> {
+        let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) else {
+            return Ok(false);
+        };
+        if matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
+            return Ok(false); // already checking
+        }
+        let name = h.name().unwrap_or_else(|| h.info_hash().as_string());
+        self.verifying.lock().unwrap().insert(
+            id,
+            Reloading {
+                name: name.clone(),
+                hash: h.info_hash().as_string(),
+            },
+        );
+        self.retries.lock().unwrap().remove(&id);
+        let res = async {
+            let out = h.output_folder().to_owned();
+            let files: Vec<PathBuf> = h.with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .map(|f| f.relative_filename.clone())
+                    .collect()
+            })?;
+            let (moves, folder) = match to {
+                Some((dir, move_files)) => {
+                    let (moves, folder) = move_plan(&out, &name, &files, dir);
+                    (if *move_files { moves } else { vec![] }, folder)
+                }
+                None => (vec![], out.clone()),
+            };
+            if to.is_some() && folder == out {
+                return Ok(());
+            }
+            let moves: Vec<_> = moves.into_iter().filter(|(from, _)| from.exists()).collect();
+            for (_, dest) in &moves {
+                anyhow::ensure!(!dest.exists(), "“{}” is already there", dest.display());
+            }
+            let s = self.settings.lock().unwrap().clone();
+            let mut opts = AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(folder.to_string_lossy().into_owned()),
+                only_files: h.only_files(),
+                trackers: Some(h.shared().trackers.iter().map(|u| u.to_string()).collect()),
+                peer_limit: Some(s.peer_limit_per_torrent),
+                preferred_id: Some(id),
+                paused: matches!(h.stats().state, TorrentStatsState::Paused),
+                ..Default::default()
+            };
+            let bytes = h.with_metadata(|m| m.torrent_bytes.clone())?;
+            let info_hash = h.info_hash();
+            self.session
+                .delete(TorrentIdOrHash::Id(id), false)
+                .await?;
+            // `mv` copies across volumes. If it fails, the torrent goes back where it was.
+            let mut failed = None;
+            for (from, dest) in &moves {
+                if let Some(parent) = dest.parent() {
+                    _ = std::fs::create_dir_all(parent);
+                }
+                let mv = tokio::process::Command::new("/bin/mv")
+                    .arg(from)
+                    .arg(dest)
+                    .output()
+                    .await;
+                if let Err(e) = mv.map_err(anyhow::Error::from).and_then(|o| {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                    anyhow::ensure!(o.status.success(), "{err}");
+                    Ok(())
+                }) {
+                    failed = Some(e.context(format!("Moving “{name}”")));
+                    opts.output_folder = Some(out.to_string_lossy().into_owned());
+                    break;
+                }
+            }
+            match self
+                .session
+                .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+                .await
+                .with_context(|| format!("“{name}” was removed for verifying and couldn't be re-added; open it again"))?
+            {
+                AddTorrentResponse::Added(..) => {}
+                // The same torrent, e.g. added again by hand meanwhile: nothing was lost.
+                AddTorrentResponse::AlreadyManaged(_, h) if h.info_hash() == info_hash => {}
+                // Its id went to another torrent in the gap, so ours never came back.
+                AddTorrentResponse::AlreadyManaged(..) | AddTorrentResponse::ListOnly(_) => {
+                    anyhow::bail!("“{name}” was removed for verifying and couldn't be re-added: its id was taken; open it again")
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        }
+        .await;
+        self.verifying.lock().unwrap().remove(&id);
+        res.map(|()| false)
+    }
 }
 
 pub struct Engine {
@@ -429,13 +669,13 @@ pub struct Engine {
     duplicates: Arc<Mutex<Vec<usize>>>,
     retries: Retries,
     stalls: Stalls,
-    kicks: Arc<Kicks>,
+    ops: Ops,
     /// When each transfer last had traffic (see [`LINGER`]).
     busy: Mutex<HashMap<usize, Instant>>,
     /// Recent (when, downloaded, uploaded) byte counters per live transfer (see [`SPEED_WINDOW`]).
     speeds: Mutex<HashMap<usize, VecDeque<(Instant, u64, u64)>>>,
-    /// Torrents being verified (id → name): briefly out of the session while they're re-added.
-    verifying: Arc<Mutex<HashMap<usize, String>>>,
+    /// Torrents being verified (id → name and hash): briefly out of the session while they're re-added.
+    verifying: Arc<Mutex<HashMap<usize, Reloading>>>,
     /// Signalled whenever an operation finishes, so the UI refreshes now rather than on its next tick.
     changed: Arc<Notify>,
     pending_seq: AtomicUsize,
@@ -483,21 +723,33 @@ impl Engine {
             }
         }
         let session = res.context("starting torrent session")?;
-        let (stalls, kicks) = (Stalls::default(), Arc::new(Kicks::default()));
-        rt.spawn(unstick(session.clone(), stalls.clone(), kicks.clone()));
         plugins::seed();
         load_uploaded();
         load_queue();
         let started_with = settings.network();
         let session_dir = settings.download_dir.clone();
         let settings = Arc::new(Mutex::new(settings));
+        let stalls = Stalls::default();
         let retries = Retries::default();
+        let verifying = Arc::new(Mutex::new(HashMap::new()));
+        let changed = Arc::new(Notify::new());
+        let ops = Ops {
+            rt: rt.handle().clone(),
+            session: session.clone(),
+            slots: Default::default(),
+            verifying: verifying.clone(),
+            retries: retries.clone(),
+            settings: settings.clone(),
+            errors: errors.clone(),
+            changed: changed.clone(),
+        };
+        rt.spawn(unstick(session.clone(), stalls.clone(), ops.clone()));
         rt.spawn(watch(
             session.clone(),
             settings.clone(),
             retries.clone(),
-            kicks.clone(),
             stalls.clone(),
+            ops.clone(),
         ));
         let engine = Self {
             rt,
@@ -508,11 +760,11 @@ impl Engine {
             duplicates: Default::default(),
             retries,
             stalls,
-            kicks,
+            ops,
             busy: Default::default(),
             speeds: Default::default(),
-            verifying: Default::default(),
-            changed: Default::default(),
+            verifying,
+            changed,
             pending_seq: Default::default(),
             next_id: Default::default(),
             session_dir,
@@ -641,6 +893,7 @@ impl Engine {
         );
         let (reviews, duplicates, label) =
             (self.reviews.clone(), self.duplicates.clone(), name.clone());
+        let reserved = self.verifying.clone();
         let (s, session_dir) = (self.settings(), self.session_dir.clone());
         let dir = dir.unwrap_or_else(|| s.download_dir.clone());
         let magnet = match &add {
@@ -700,8 +953,28 @@ impl Engine {
                 let AddTorrentResponse::ListOnly(meta) = res else {
                     return Ok(());
                 };
+                // Metadata in: past here aborting could leave the torrent half-added, so `remove` only
+                // unlists us and each finish below undoes its own work if that happened.
+                {
+                    let mut l = pending.lock().unwrap();
+                    let Some(p) = l.iter_mut().find(|p| p.id == pending_id) else {
+                        return Ok(()); // removed while the metadata was still coming
+                    };
+                    p.starting = true;
+                }
+                // Unlists us; true if `remove` already had, i.e. the add was cancelled. One lock for both, so a
+                // removal can't land between the check and the unlisting.
+                let cancelled = || {
+                    let mut l = pending.lock().unwrap();
+                    let before = l.len();
+                    l.retain(|p| p.id != pending_id);
+                    l.len() == before
+                };
                 if let Some(h) = session.get(TorrentIdOrHash::Hash(meta.info_hash)) {
-                    return Ok(dup(h.id()));
+                    if !cancelled() {
+                        dup(h.id());
+                    }
+                    return Ok(());
                 }
                 let sub = meta
                     .output_folder
@@ -724,20 +997,38 @@ impl Engine {
                         .collect();
                     let wanted = files.iter().map(|f| f.0).collect();
                     let name = meta.info.name().map_or(label, |n| n.into_owned());
-                    reviews.lock().unwrap().push(Review {
-                        name,
-                        files,
-                        wanted,
-                        dir,
-                        paused,
-                        sub,
-                        meta,
-                    });
+                    if !cancelled() {
+                        reviews.lock().unwrap().push(Review {
+                            name,
+                            files,
+                            wanted,
+                            dir,
+                            paused,
+                            sub,
+                            meta,
+                        });
+                    }
                     return Ok(());
                 }
-                start(&session, &next_id, &s, meta, dir.join(sub), None, paused)
-                    .await
-                    .map(drop)
+                let hash = meta.info_hash.as_string();
+                let started = start(
+                    &session,
+                    &next_id,
+                    &s,
+                    meta,
+                    dir.join(sub),
+                    None,
+                    paused,
+                    &reserved,
+                )
+                .await;
+                if cancelled()
+                    && let Ok(Started::Added(id)) = started
+                {
+                    session.delete(TorrentIdOrHash::Id(id), false).await?;
+                    unqueue(&hash);
+                }
+                started.map(drop)
             }
             .await;
             pending.lock().unwrap().retain(|p| p.id != pending_id);
@@ -752,6 +1043,7 @@ impl Engine {
             tries: 0,
             next: Instant::now(),
             retry_now,
+            starting: false,
         });
     }
 
@@ -803,12 +1095,16 @@ impl Engine {
     /// Starts a reviewed torrent with the folder and files picked for it.
     pub fn confirm(&self, r: Review) {
         let (session, next_id, s) = (self.session.clone(), self.next_id.clone(), self.settings());
-        let duplicates = self.duplicates.clone();
+        let (duplicates, reserved) = (self.duplicates.clone(), self.verifying.clone());
         let folder = r.folder();
         let only = (r.wanted.len() < r.files.len()).then(|| r.wanted.into_iter().collect());
         self.run(async move {
             // Added meanwhile, e.g. from a second Add window for the same torrent.
-            if let Some(id) = start(&session, &next_id, &s, r.meta, folder, only, r.paused).await? {
+            if let Started::Already(id) = start(
+                &session, &next_id, &s, r.meta, folder, only, r.paused, &reserved,
+            )
+            .await?
+            {
                 duplicates.lock().unwrap().push(id);
             }
             Ok(())
@@ -820,10 +1116,18 @@ impl Engine {
         std::mem::take(&mut self.duplicates.lock().unwrap())
     }
 
-    /// One torrent as the window and the APIs show it: the moment a [`kick`] spends paused doesn't show.
+    /// One torrent as the window and the APIs show it: the moment a peer refresh spends paused doesn't show.
     pub fn row(&self, id: usize, h: &ManagedTorrent) -> Row {
         let mut r = Row::new(id, h);
-        if r.state == State::Paused && self.kicks.ids.lock().unwrap().contains(&id) {
+        if r.state == State::Paused
+            && self
+                .ops
+                .slots
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(fsm::Slot::kicking)
+        {
             r.state = if h.stats().finished {
                 State::Seeding
             } else {
@@ -851,6 +1155,11 @@ impl Engine {
 
     /// Every transfer, including magnets still waiting for metadata.
     pub fn rows(&self) -> Vec<Row> {
+        // Lock order: verifying, pending, then the session and the rest. Nothing may take these two in another order.
+        // Held across the whole snapshot: a verify or pending add that moves into the session between reads would
+        // otherwise be in neither and its row would vanish for a frame, dropping the window's selection.
+        let verifying = self.verifying.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
         let mut rows: Vec<Row> = self
             .session
             .with_torrents(|it| it.map(|(id, h)| self.row(id, h)).collect());
@@ -882,11 +1191,11 @@ impl Engine {
             }
         }
         // A verify in its remove/re-add gap keeps its row (and selection) as "Checking".
-        for (&id, name) in self.verifying.lock().unwrap().iter() {
+        for (&id, reloading) in verifying.iter() {
             if !rows.iter().any(|r| r.id == id) {
                 rows.push(Row {
                     state: State::Checking,
-                    ..Row::pending(id, name)
+                    ..Row::pending(id, &reloading.name)
                 });
             }
         }
@@ -894,7 +1203,7 @@ impl Engine {
         self.speeds.lock().unwrap().retain(|id, _| ids.contains(id));
         // librqbit keeps torrents in a HashMap; without this, adding one can reshuffle the whole list.
         rows.sort_by_key(|r| r.id);
-        rows.extend(self.pending.lock().unwrap().iter().map(|p| Row {
+        rows.extend(pending.iter().map(|p| Row {
             tries: p.tries,
             retry_in: (p.tries > 0).then(|| secs(p.next)),
             ..Row::pending(p.id, &p.name)
@@ -934,124 +1243,25 @@ impl Engine {
             retries.remove(&id);
         }
         drop(retries);
-        let (session, kicks) = (self.session.clone(), self.kicks.clone());
-        self.run(async move {
-            // Waits out a kick in progress, which would otherwise resume right after this pause.
-            let _serial = kicks.serial.lock().await;
-            let handle = session
-                .get(TorrentIdOrHash::Id(id))
-                .context("torrent not found")?;
-            // Already there (a click on a row that hadn't refreshed yet, a remote's "start all"): librqbit
-            // would fail with "already paused" / "already live".
-            let running =
-                !handle.is_paused() && !matches!(handle.stats().state, TorrentStatsState::Error);
-            match (paused, running) {
-                (true, true) => session.pause(&handle).await,
-                (false, false) => session.unpause(&handle).await,
-                _ => Ok(()),
-            }
-        });
+        self.ops.submit(
+            id,
+            if paused {
+                fsm::Cmd::Pause(fsm::Source::User)
+            } else {
+                fsm::Cmd::Resume(fsm::Source::User)
+            },
+        );
     }
 
     /// Re-checks every piece on disk.
     pub fn verify(&self, id: usize) {
-        self.reload(id, None);
+        self.ops.submit(id, fsm::Cmd::Reload(None));
     }
 
     /// Moves a torrent's data into `dir` (without `move_files`, uses a copy already there), then re-checks it there.
     pub fn relocate(&self, id: usize, dir: PathBuf, move_files: bool) {
-        self.reload(id, Some((dir, move_files)));
-    }
-
-    /// librqbit only re-hashes a torrent it adds without saved progress, and can't change a torrent's folder, so
-    /// this removes it (keeping files; saved progress is dropped with it) and re-adds it under the same id with the
-    /// same files, trackers and paused state, in its folder or, moving its data first, in `to`.
-    fn reload(&self, id: usize, to: Option<(PathBuf, bool)>) {
-        let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) else {
-            return;
-        };
-        if matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
-            return; // already checking
-        }
-        let name = h.name().unwrap_or_else(|| h.info_hash().as_string());
-        if self
-            .verifying
-            .lock()
-            .unwrap()
-            .insert(id, name.clone())
-            .is_some()
-        {
-            return;
-        }
-        self.retries.lock().unwrap().remove(&id);
-        let (session, verifying, s) = (
-            self.session.clone(),
-            self.verifying.clone(),
-            self.settings(),
-        );
-        self.run(async move {
-            let res = async {
-                let out = h.output_folder().to_owned();
-                let files: Vec<PathBuf> = h.with_metadata(|m| {
-                    m.file_infos.iter().map(|f| f.relative_filename.clone()).collect()
-                })?;
-                let (moves, folder) = match &to {
-                    Some((dir, move_files)) => {
-                        let (moves, folder) = move_plan(&out, &name, &files, dir);
-                        (if *move_files { moves } else { vec![] }, folder)
-                    }
-                    None => (vec![], out.clone()),
-                };
-                if to.is_some() && folder == out {
-                    return Ok(());
-                }
-                let moves: Vec<_> = moves.into_iter().filter(|(from, _)| from.exists()).collect();
-                for (_, dest) in &moves {
-                    anyhow::ensure!(!dest.exists(), "“{}” is already there", dest.display());
-                }
-                let mut opts = AddTorrentOptions {
-                    overwrite: true,
-                    output_folder: Some(folder.to_string_lossy().into_owned()),
-                    only_files: h.only_files(),
-                    trackers: Some(h.shared().trackers.iter().map(|u| u.to_string()).collect()),
-                    peer_limit: Some(s.peer_limit_per_torrent),
-                    preferred_id: Some(id),
-                    paused: matches!(h.stats().state, TorrentStatsState::Paused),
-                    ..Default::default()
-                };
-                let bytes = h.with_metadata(|m| m.torrent_bytes.clone())?;
-                session.delete(TorrentIdOrHash::Id(id), false).await?;
-                // `mv` copies across volumes. If it fails, the torrent goes back where it was.
-                let mut failed = None;
-                for (from, dest) in &moves {
-                    if let Some(parent) = dest.parent() {
-                        _ = std::fs::create_dir_all(parent);
-                    }
-                    let mv = tokio::process::Command::new("/bin/mv")
-                        .arg(from)
-                        .arg(dest)
-                        .output()
-                        .await;
-                    if let Err(e) = mv.map_err(anyhow::Error::from).and_then(|o| {
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
-                        anyhow::ensure!(o.status.success(), "{err}");
-                        Ok(())
-                    }) {
-                        failed = Some(e.context(format!("Moving “{name}”")));
-                        opts.output_folder = Some(out.to_string_lossy().into_owned());
-                        break;
-                    }
-                }
-                session
-                    .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
-                    .await
-                    .with_context(|| format!("“{name}” was removed for verifying and couldn't be re-added; open it again"))?;
-                failed.map_or(Ok(()), Err)
-            }
-            .await;
-            verifying.lock().unwrap().remove(&id);
-            res
-        });
+        self.ops
+            .submit(id, fsm::Cmd::Reload(Some((dir, move_files))));
     }
 
     /// Fresh tracker announces and DHT lookups ("Ask for More Peers").
@@ -1062,32 +1272,24 @@ impl Engine {
         if !matches!(h.stats().state, TorrentStatsState::Live) {
             return;
         }
-        let (session, kicks) = (self.session.clone(), self.kicks.clone());
-        self.run(async move { Ok(kick(&session, &kicks, &h).await) });
+        self.ops.submit(id, fsm::Cmd::Kick);
     }
 
     /// Removing a pending add cancels it.
     pub fn remove(&self, id: usize, delete_files: bool) {
         let mut pending = self.pending.lock().unwrap();
         if let Some(i) = pending.iter().position(|p| p.id == id) {
-            pending.remove(i).task.abort();
+            // Once it's adding the torrent, aborting could leave it added anyway or paused: unlist it
+            // and let the task undo its add.
+            let p = pending.remove(i);
+            if !p.starting {
+                p.task.abort();
+            }
             self.changed.notify_one();
             return;
         }
         drop(pending);
-        let session = self.session.clone();
-        self.run(async move {
-            // Already gone: a second click before the list caught up.
-            let Some(h) = session.get(TorrentIdOrHash::Id(id)) else {
-                return Ok(());
-            };
-            session
-                .delete(TorrentIdOrHash::Id(id), delete_files)
-                .await?;
-            UPLOADED.lock().unwrap().remove(&h.info_hash().as_string());
-            unqueue(&h.info_hash().as_string());
-            Ok(())
-        });
+        self.ops.submit(id, fsm::Cmd::Remove { delete_files });
     }
 
     pub fn set_file_wanted(&self, id: usize, file: usize, wanted: bool) {
@@ -1129,16 +1331,8 @@ impl Engine {
             Ok(url) => url,
             Err(e) => return self.report(format!("{e:#}")),
         };
-        let session = self.session.clone();
-        self.run(async move {
-            let handle = session
-                .get(TorrentIdOrHash::Id(id))
-                .context("torrent not found")?;
-            if handle.is_paused() {
-                session.unpause(&handle).await?;
-            }
-            crate::stream::open(url).await
-        });
+        self.set_paused(id, false);
+        self.run(crate::stream::open(url));
     }
 
     /// The magnet link for a torrent, with its trackers.
@@ -1175,26 +1369,41 @@ impl Engine {
         let session = rt
             .block_on(Session::new_with_opts(dir.clone(), opts))
             .unwrap();
-        let settings = Settings::default();
+        let settings = Arc::new(Mutex::new(Settings::default()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let retries = Retries::default();
+        let verifying = Arc::new(Mutex::new(HashMap::new()));
+        let changed = Arc::new(Notify::new());
+        let ops = Ops {
+            rt: rt.handle().clone(),
+            session: session.clone(),
+            slots: Default::default(),
+            verifying: verifying.clone(),
+            retries: retries.clone(),
+            settings: settings.clone(),
+            errors: errors.clone(),
+            changed: changed.clone(),
+        };
+        let started_with = settings.lock().unwrap().network();
         Self {
             rt,
             session,
-            errors: Default::default(),
+            errors,
             pending: Default::default(),
             reviews: Default::default(),
             duplicates: Default::default(),
-            retries: Default::default(),
+            retries,
             stalls: Default::default(),
-            kicks: Default::default(),
+            ops,
             busy: Default::default(),
             speeds: Default::default(),
-            verifying: Default::default(),
-            changed: Default::default(),
+            verifying,
+            changed,
             pending_seq: Default::default(),
             next_id: Default::default(),
             session_dir: dir,
-            started_with: settings.network(),
-            settings: Arc::new(Mutex::new(settings)),
+            started_with,
+            settings,
         }
     }
 
@@ -1209,6 +1418,35 @@ fn report(errors: &Mutex<Vec<String>>, e: String) {
     if !errors.contains(&e) {
         errors.push(e);
     }
+}
+
+/// Replaces `path` with `bytes` through a temporary file and a rename, so a crash never leaves it half-written.
+/// `private` files are readable by this user only, from their first byte.
+fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".part");
+    let temp = PathBuf::from(temp);
+    match std::fs::remove_file(&temp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(if private { 0o600 } else { 0o644 })
+        .open(&temp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    std::fs::rename(&temp, path)
 }
 
 /// What moving a torrent with output folder `out` into `dir` moves, as (from, to) paths, and its new output folder.
@@ -1231,7 +1469,16 @@ fn move_plan(
     }
 }
 
-/// Adds a torrent whose metadata is already resolved; `Some(id)` if it was already in the session.
+/// What [`start`] did.
+#[derive(Debug, PartialEq)]
+enum Started {
+    /// Added to the session under this id.
+    Added(usize),
+    /// Already in the session under this id.
+    Already(usize),
+}
+
+/// Adds a torrent whose metadata is already resolved.
 async fn start(
     session: &Arc<Session>,
     next_id: &Mutex<usize>,
@@ -1240,18 +1487,33 @@ async fn start(
     folder: PathBuf,
     only_files: Option<Vec<usize>>,
     paused: bool,
-) -> anyhow::Result<Option<usize>> {
+    reserved: &Mutex<HashMap<usize, Reloading>>,
+) -> anyhow::Result<Started> {
     let folder = folder.to_string_lossy().into_owned();
     // A full queue: the download waits its turn, paused, until `watch` starts it.
     let queue = !paused && s.queue_enabled && {
         let stats: Vec<_> = session.with_torrents(|it| it.map(|(id, h)| (id, h.stats())).collect());
-        busy(stats.iter().map(|(id, st)| (*id, st)), &HashSet::new()) >= s.queue_size
+        busy(
+            stats.iter().map(|(id, st)| (*id, st)),
+            &HashSet::new(),
+            &HashSet::new(),
+        ) >= s.queue_size
     };
     let paused = paused || queue;
     loop {
         // librqbit's JSON persistence hands out "highest saved id + 1", so concurrent adds collide
         // and all but one come back as AlreadyManaged. Hand out ids ourselves.
         let floor = session.with_torrents(|it| it.map(|(id, _)| id + 1).max().unwrap_or(0));
+        // Ids of torrents briefly out of the session for a re-check: librqbit would call a collision
+        // with one of those "already managed" and the re-add would be dropped.
+        let held = reserved
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|id| id + 1)
+            .max()
+            .unwrap_or(0);
+        let floor = floor.max(held);
         let id = {
             let mut n = next_id.lock().unwrap();
             *n = (*n).max(floor) + 1;
@@ -1279,10 +1541,10 @@ async fn start(
                     save_queue(&q);
                 }
                 plugins::run(plugins::ADDED, id, &h, s);
-                return Ok(None);
+                return Ok(Started::Added(id));
             }
-            AddTorrentResponse::AlreadyManaged(id, _) => return Ok(Some(id)),
-            AddTorrentResponse::ListOnly(_) => return Ok(None),
+            AddTorrentResponse::AlreadyManaged(id, _) => return Ok(Started::Already(id)),
+            AddTorrentResponse::ListOnly(_) => anyhow::bail!("unexpected list-only reply"),
         }
     }
 }
@@ -1407,7 +1669,7 @@ fn average(
 
 /// Restarts downloads that stopped making progress: a pause/resume drops dead connections and asks
 /// trackers and the DHT for fresh peers.
-async fn unstick(session: Arc<Session>, stalls: Stalls, kicks: Arc<Kicks>) {
+async fn unstick(session: Arc<Session>, stalls: Stalls, ops: Ops) {
     let mut every = tokio::time::interval(Duration::from_secs(15));
     loop {
         every.tick().await;
@@ -1415,7 +1677,7 @@ async fn unstick(session: Arc<Session>, stalls: Stalls, kicks: Arc<Kicks>) {
             it.filter_map(|(id, h)| {
                 let st = h.stats();
                 (matches!(st.state, TorrentStatsState::Live) && !st.finished)
-                    .then(|| (id, h.clone(), st.progress_bytes))
+                    .then_some((id, st.progress_bytes))
             })
             .collect()
         });
@@ -1423,38 +1685,25 @@ async fn unstick(session: Arc<Session>, stalls: Stalls, kicks: Arc<Kicks>) {
         let mut due = vec![];
         {
             let mut last = stalls.lock().unwrap();
-            let ids: HashSet<usize> = live.iter().map(|(id, ..)| *id).collect();
+            let ids: HashSet<usize> = live.iter().map(|(id, _)| *id).collect();
             last.retain(|id, _| ids.contains(id));
-            for (id, h, bytes) in live {
+            for (id, bytes) in live {
                 let (seen, since, kicks) = last.entry(id).or_insert((bytes, now, 0));
                 if *seen != bytes {
                     (*seen, *since, *kicks) = (bytes, now, 0);
-                // The rest wait for the next pass, so a mass stall can't hold pauses by hand up for long.
+                // The rest start on the next pass, so a mass stall doesn't kick everything at once.
                 } else if due.len() < KICKS_PER_PASS
                     && now - *since >= backoff(STALL, *kicks, STALL_CAP)
                 {
                     (*since, *kicks) = (now, *kicks + 1);
-                    due.push(h);
+                    due.push(id);
                 }
             }
         }
-        for h in due {
-            kick(&session, &kicks, &h).await;
+        for id in due {
+            ops.submit(id, fsm::Cmd::Kick);
         }
     }
-}
-
-/// Pause and resume: drops dead connections and asks trackers and the DHT for fresh peers. While it runs the
-/// torrent is listed in `kicks.ids`, so its moment paused neither shows nor counts as paused by the user.
-async fn kick(session: &Arc<Session>, kicks: &Kicks, h: &Arc<ManagedTorrent>) {
-    let _serial = kicks.serial.lock().await;
-    kicks.ids.lock().unwrap().insert(h.id());
-    if session.pause(h).await.is_ok()
-        && let Err(e) = session.unpause(h).await
-    {
-        eprintln!("Torrie: resuming after a peer refresh: {e:#}");
-    }
-    kicks.ids.lock().unwrap().remove(&h.id());
 }
 
 /// Saves a settings change and applies the live parts (speed limits).
@@ -1472,15 +1721,17 @@ fn update(
     s.save()
 }
 
-/// Advances every torrent's retry state; returns the errored torrents to restart now.
+/// Advances every torrent's retry state; returns the errored torrents to restart now, taking a slot from `free` for
+/// each one that needs one (an unfinished download waits for the queue).
 fn retry_due(
     retries: &mut HashMap<usize, Retry>,
-    torrents: impl Iterator<Item = (usize, TorrentStatsState)>,
+    torrents: impl Iterator<Item = (usize, TorrentStatsState, bool)>,
     now: Instant,
+    free: &mut usize,
 ) -> Vec<usize> {
     let mut seen = HashSet::new();
     let mut due = vec![];
-    for (id, state) in torrents {
+    for (id, state, needs_slot) in torrents {
         seen.insert(id);
         match state {
             TorrentStatsState::Error => {
@@ -1490,9 +1741,16 @@ fn retry_due(
                 });
                 r.ok_since = None;
                 if r.next.is_some_and(|at| now >= at) {
+                    // No slot: it stays due, unspent, until the queue has room.
+                    if needs_slot && *free == 0 {
+                        continue;
+                    }
                     r.tries += 1;
                     r.next = (r.tries < RETRY_MAX)
                         .then(|| now + backoff(RETRY_FIRST, r.tries, Duration::MAX));
+                    if needs_slot {
+                        *free -= 1;
+                    }
                     due.push(id);
                 }
             }
@@ -1512,18 +1770,21 @@ fn retry_due(
 }
 
 /// Downloads using a slot of the download queue: running or checking, unfinished, and not `stalled` (no progress
-/// for minutes, so a dead torrent doesn't hold up the line).
+/// for minutes, so a dead torrent doesn't hold up the line). `running` ids count whatever their state: a peer
+/// refresh reads as paused for a moment but is still a running download.
 fn busy<'a>(
     torrents: impl Iterator<Item = (usize, &'a librqbit::TorrentStats)>,
     stalled: &HashSet<usize>,
+    running: &HashSet<usize>,
 ) -> usize {
     torrents
         .filter(|(id, st)| {
             !st.finished
-                && matches!(
-                    st.state,
-                    TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
-                )
+                && (running.contains(id)
+                    || matches!(
+                        st.state,
+                        TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
+                    ))
                 && !stalled.contains(id)
         })
         .count()
@@ -1546,7 +1807,7 @@ fn load_queue() {
 fn save_queue(q: &[String]) {
     let res = serde_json::to_vec(q)
         .map_err(Into::into)
-        .and_then(|b| std::fs::write(queue_path(), b));
+        .and_then(|b| write_atomic(&queue_path(), &b, false));
     if let Err(e) = res {
         eprintln!("Torrie: saving the download queue: {e}");
     }
@@ -1606,8 +1867,8 @@ fn shift(q: &mut [String], hashes: &HashSet<String>, how: &str) {
 }
 
 /// Takes up to `free` hashes off the front of the queue that are paused (`paused(hash)` is `Some(true)`), to
-/// start. Drops ones that started some other way (`Some(false)`); keeps ones not in the session (`None`: mid-verify
-/// or move).
+/// start. Drops ones that started some other way or are gone (`Some(false)`); keeps ones the caller says to wait
+/// for (`None`: mid-verify or move).
 fn dequeue(q: &mut Vec<String>, free: usize, paused: impl Fn(&str) -> Option<bool>) -> Vec<String> {
     let mut next = vec![];
     q.retain(|h| match paused(h) {
@@ -1683,7 +1944,7 @@ pub fn save_uploaded() {
         .collect();
     let res = serde_json::to_vec(&totals)
         .map_err(Into::into)
-        .and_then(|b| std::fs::write(uploaded_path(), b));
+        .and_then(|b| write_atomic(&uploaded_path(), &b, false));
     if let Err(e) = res {
         eprintln!("Torrie: saving upload totals: {e}");
     }
@@ -1693,9 +1954,11 @@ pub fn save_uploaded() {
 /// - `torrent-done` plugins when a download finishes. Only torrents seen downloading count, so torrents
 ///   restored already complete (or re-checked on launch) don't fire again.
 /// - Lifetime upload totals (see [`UPLOADED`]), saved once a minute while they change.
-/// - The ratio limit (stop seeding at ratio, on lifetime upload), then `torrent-done-seeding` plugins.
-///   Resuming a stopped torrent by hand keeps it seeding, as does one already past the limit at launch.
-/// - Automatic retries of errored torrents (see [`Retry`]).
+/// - The ratio limit (stop seeding at ratio, on lifetime upload); stopping exactly once also runs the
+///   `torrent-done-seeding` plugins. Resuming a stopped torrent by hand keeps it seeding, as does one already past
+///   the limit at launch.
+/// - The download queue: the next paused torrents start while fewer than `queue_size` downloads use a slot.
+/// - Automatic retries of errored torrents (see [`Retry`]) that have a download slot, or need none to seed.
 /// - The alternative speed schedule. It only flips the switch when the schedule
 ///   changes, so switching by hand in between sticks.
 /// - Keep awake: `caffeinate` runs while anything downloads, and dies with Torrie even if Torrie crashes.
@@ -1703,8 +1966,8 @@ async fn watch(
     session: Arc<Session>,
     settings: Arc<Mutex<Settings>>,
     retries: Retries,
-    kicks: Arc<Kicks>,
     stalls: Stalls,
+    ops: Ops,
 ) {
     let mut downloading: HashSet<usize> = HashSet::new();
     // Stopped once, or past the limit when first seen (resumed by hand before a relaunch): left seeding.
@@ -1734,7 +1997,29 @@ async fn watch(
         let torrents: Vec<_> =
             session.with_torrents(|it| it.map(|(id, h)| (id, h.clone(), h.stats())).collect());
         // A kicked torrent was running a moment ago and is again a moment later.
-        let kicked = kicks.ids.lock().unwrap().clone();
+        let kicked: HashSet<usize> = {
+            let slots = ops.slots.lock().unwrap();
+            slots
+                .iter()
+                .filter(|(_, slot)| slot.kicking())
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let limit = if s.queue_enabled {
+            s.queue_size
+        } else {
+            usize::MAX
+        };
+        let stalled: HashSet<usize> = (stalls.lock().unwrap().iter())
+            .filter(|(_, st)| st.2 > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut free = limit.saturating_sub(busy(
+            torrents.iter().map(|(id, _, st)| (*id, st)),
+            &stalled,
+            &kicked,
+        ));
+        // An errored torrent that needs a slot takes one from `free` as it starts.
         let states = torrents.iter().map(|(id, _, st)| {
             (
                 *id,
@@ -1743,16 +2028,22 @@ async fn watch(
                 } else {
                     st.state
                 },
+                !st.finished,
             )
         });
-        let due = retry_due(&mut retries.lock().unwrap(), states, Instant::now());
-        for (_, h, _) in torrents.iter().filter(|(id, ..)| due.contains(id)) {
-            _ = session.unpause(h).await;
+        let due = retry_due(
+            &mut retries.lock().unwrap(),
+            states,
+            Instant::now(),
+            &mut free,
+        );
+        for id in due {
+            ops.submit(id, fsm::Cmd::Resume(fsm::Source::Retry));
         }
         let awake = s.keep_awake
-            && torrents
-                .iter()
-                .any(|(_, _, st)| matches!(st.state, TorrentStatsState::Live) && !st.finished);
+            && torrents.iter().any(|(id, _, st)| {
+                !st.finished && (kicked.contains(id) || matches!(st.state, TorrentStatsState::Live))
+            });
         if awake && caffeinate.is_none() {
             // -i holds off idle sleep only; the display still sleeps. -w exits with Torrie.
             caffeinate = tokio::process::Command::new("/usr/bin/caffeinate")
@@ -1766,37 +2057,33 @@ async fn watch(
         }
 
         // The download queue: the next in line start while fewer than `queue_size` downloads use a slot.
-        let limit = if s.queue_enabled {
-            s.queue_size
-        } else {
-            usize::MAX
-        };
-        let stalled: HashSet<usize> = (stalls.lock().unwrap().iter())
-            .filter(|(_, st)| st.2 > 0)
-            .map(|(id, _)| *id)
-            .collect();
-        let free =
-            limit.saturating_sub(busy(torrents.iter().map(|(id, _, st)| (*id, st)), &stalled));
         let paused: HashMap<String, bool> = (torrents.iter())
-            .map(|(_, h, st)| {
-                let p = matches!(st.state, TorrentStatsState::Paused);
+            .map(|(id, h, st)| {
+                // Mid refresh it reads as paused, but it's running.
+                let p = matches!(st.state, TorrentStatsState::Paused) && !kicked.contains(id);
                 (h.info_hash().as_string(), p)
             })
+            .collect();
+        let verifying: HashSet<String> = (ops.verifying.lock().unwrap().values())
+            .map(|r| r.hash.clone())
             .collect();
         let next = {
             let mut q = QUEUE.lock().unwrap();
             let before = q.len();
-            let next = dequeue(&mut q, free, |h| paused.get(h).copied());
+            let next = dequeue(&mut q, free, |h| match paused.get(h) {
+                Some(&p) => Some(p),
+                None if verifying.contains(h) => None,
+                None => Some(false),
+            });
             if q.len() != before {
                 save_queue(&q);
             }
             next
         };
-        for (_, h, _) in torrents
-            .iter()
-            .filter(|(_, h, _)| next.contains(&h.info_hash().as_string()))
-        {
-            _ = session.unpause(h).await;
+        for (id, h, _) in torrents.iter() {
+            if next.contains(&h.info_hash().as_string()) {
+                ops.submit(*id, fsm::Cmd::Resume(fsm::Source::Queue));
+            }
         }
 
         let ids: HashSet<usize> = torrents.iter().map(|(id, ..)| *id).collect();
@@ -1834,10 +2121,10 @@ async fn watch(
             }
             if s.ratio_limit_enabled
                 && ratio >= s.ratio_limit
-                && ratio_stopped.insert(id)
-                && session.pause(&h).await.is_ok()
+                && !ratio_stopped.contains(&id)
+                && ops.submit(id, fsm::Cmd::Pause(fsm::Source::Ratio)) != fsm::Decision::Drop
             {
-                plugins::run(plugins::DONE_SEEDING, id, &h, &s);
+                ratio_stopped.insert(id);
             }
         }
         if unsaved && saved.elapsed() >= Duration::from_secs(60) {
@@ -2022,12 +2309,120 @@ mod tests {
         };
         wait(&ready);
         e.relocate(id, to.clone(), true);
-        wait(&|| e.verifying.lock().unwrap().is_empty() && ready());
+        wait(&|| {
+            e.ops.slots.lock().unwrap().is_empty()
+                && e.verifying.lock().unwrap().is_empty()
+                && ready()
+        });
         assert!(e.errors.lock().unwrap().is_empty(), "{:?}", e.errors);
         assert!(!file.exists() && to.join("a.bin").exists());
         let h = e.session.get(TorrentIdOrHash::Id(id)).unwrap();
         assert_eq!(h.output_folder(), to);
         assert!(h.stats().finished);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn wait_for(done: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out");
+    }
+
+    /// Remove lands after a verify's re-add and doesn't get lost in its gap.
+    #[test]
+    fn remove_during_verify_waits_then_removes() {
+        let root = std::env::temp_dir().join(format!("torrie-remove-{}", std::process::id()));
+        let from = root.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        let file = from.join("a.bin");
+        std::fs::write(&file, vec![7u8; 100_000]).unwrap();
+        let e = Engine::offline(from.clone());
+        let id = e.rt.block_on(async {
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let t = librqbit::create_torrent(&file, Default::default(), &spawner)
+                .await
+                .unwrap();
+            let opts = AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(from.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            match e
+                .session
+                .add_torrent(AddTorrent::from_bytes(t.as_bytes().unwrap()), Some(opts))
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::Added(id, _) => id,
+                _ => panic!("not added"),
+            }
+        });
+        let ready = || {
+            e.session
+                .get(TorrentIdOrHash::Id(id))
+                .is_some_and(|h| matches!(h.stats().state, TorrentStatsState::Live))
+        };
+        wait_for(ready);
+        e.verify(id);
+        e.remove(id, false);
+        wait_for(|| {
+            e.ops.slots.lock().unwrap().is_empty() && e.verifying.lock().unwrap().is_empty()
+        });
+        assert!(e.session.get(TorrentIdOrHash::Id(id)).is_none());
+        assert!(e.errors.lock().unwrap().is_empty(), "{:?}", e.errors);
+        assert!(file.exists(), "removed without its files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A pause during a verify runs after its re-add, so the torrent ends up stopped.
+    #[test]
+    fn pause_during_verify_sticks() {
+        let root = std::env::temp_dir().join(format!("torrie-pause-{}", std::process::id()));
+        let from = root.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        let file = from.join("a.bin");
+        std::fs::write(&file, vec![7u8; 100_000]).unwrap();
+        let e = Engine::offline(from.clone());
+        let id = e.rt.block_on(async {
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let t = librqbit::create_torrent(&file, Default::default(), &spawner)
+                .await
+                .unwrap();
+            let opts = AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(from.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            match e
+                .session
+                .add_torrent(AddTorrent::from_bytes(t.as_bytes().unwrap()), Some(opts))
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::Added(id, _) => id,
+                _ => panic!("not added"),
+            }
+        });
+        let ready = || {
+            e.session
+                .get(TorrentIdOrHash::Id(id))
+                .is_some_and(|h| matches!(h.stats().state, TorrentStatsState::Live))
+        };
+        wait_for(ready);
+        e.verify(id);
+        e.set_paused(id, true);
+        wait_for(|| {
+            e.ops.slots.lock().unwrap().is_empty()
+                && e.verifying.lock().unwrap().is_empty()
+                && e.session.get(TorrentIdOrHash::Id(id)).is_some()
+        });
+        let h = e.session.get(TorrentIdOrHash::Id(id)).unwrap();
+        assert!(h.is_paused());
+        assert!(e.errors.lock().unwrap().is_empty(), "{:?}", e.errors);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2164,7 +2559,8 @@ mod tests {
         let t0 = Instant::now();
         let min = |m: u64| t0 + Duration::from_secs(60 * m);
         let tick = |r: &mut HashMap<usize, Retry>, s: TorrentStatsState, at: Instant| {
-            retry_due(r, [(1, s)].into_iter(), at)
+            let mut free = usize::MAX;
+            retry_due(r, [(1, s, true)].into_iter(), at, &mut free)
         };
         assert!(
             tick(&mut r, Error, t0).is_empty(),
@@ -2192,8 +2588,55 @@ mod tests {
         tick(&mut r, Paused, at);
         assert!(r.is_empty());
         tick(&mut r, Error, at);
-        retry_due(&mut r, std::iter::empty(), at);
+        let mut free = usize::MAX;
+        retry_due(&mut r, std::iter::empty(), at, &mut free);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn retries_wait_for_a_queue_slot() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(86_400);
+        let retry = || Retry {
+            tries: 1,
+            next: Some(t0),
+            ..Default::default()
+        };
+        // With no slot, an unfinished download waits and its try isn't spent.
+        let mut r = HashMap::from([(1, retry())]);
+        let mut free = 0;
+        let due = retry_due(
+            &mut r,
+            [(1, TorrentStatsState::Error, true)].into_iter(),
+            later,
+            &mut free,
+        );
+        assert!(due.is_empty());
+        assert_eq!((r[&1].tries, r[&1].next), (1, Some(t0)));
+        // A finished one seeds without a download slot.
+        let due = retry_due(
+            &mut r,
+            [(1, TorrentStatsState::Error, false)].into_iter(),
+            later,
+            &mut free,
+        );
+        assert_eq!(due, vec![1]);
+        assert_eq!(free, 0, "seeding takes no slot");
+        // One slot starts exactly one of two.
+        let mut r = HashMap::from([(1, retry()), (2, retry())]);
+        let mut free = 1;
+        let due = retry_due(
+            &mut r,
+            [
+                (1, TorrentStatsState::Error, true),
+                (2, TorrentStatsState::Error, true),
+            ]
+            .into_iter(),
+            later,
+            &mut free,
+        );
+        assert_eq!(due, vec![1]);
+        assert_eq!(free, 0);
     }
 
     #[test]
@@ -2201,7 +2644,16 @@ mod tests {
         // What `set_paused(id, true)` leaves for an errored torrent.
         let mut r = HashMap::from([(1, Retry::default())]);
         let day = Instant::now() + Duration::from_secs(86_400);
-        assert!(retry_due(&mut r, [(1, TorrentStatsState::Error)].into_iter(), day).is_empty());
+        let mut free = usize::MAX;
+        assert!(
+            retry_due(
+                &mut r,
+                [(1, TorrentStatsState::Error, true)].into_iter(),
+                day,
+                &mut free
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2216,5 +2668,127 @@ mod tests {
         s.alt_speed_enabled = true;
         assert_eq!(s.limits().download_bps.map(|b| b.get()), Some(50_000));
         assert_eq!(s.limits().upload_bps.map(|b| b.get()), Some(50_000));
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_hides() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("torrie-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let part = dir.join("settings.json.part");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        write_atomic(&path, b"first", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(mode(&path), 0o600);
+        assert!(!part.exists(), "no temp file left behind");
+
+        // A crashed earlier write leaves its temp behind; the next one clears it.
+        std::fs::write(&part, b"half").unwrap();
+        write_atomic(&path, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(mode(&path), 0o600);
+        assert!(!part.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sanitize_resets_relative_folders() {
+        let mut s = Settings {
+            download_dir: "rel".into(),
+            watch_dir: "x/y".into(),
+            ..Default::default()
+        };
+        s.sanitize();
+        let downloads = home().join("Downloads");
+        assert_eq!(s.download_dir, downloads);
+        assert_eq!(s.watch_dir, downloads);
+
+        let mut s = Settings {
+            download_dir: "/tmp/torrie-downloads".into(),
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.download_dir, Path::new("/tmp/torrie-downloads"));
+    }
+
+    /// Ids held by torrents out for a re-check aren't handed to a torrent added meanwhile: librqbit
+    /// would report a collision as "already managed" and the re-add would be lost.
+    #[test]
+    fn reserved_ids_are_skipped() {
+        let root = std::env::temp_dir().join(format!("torrie-reserved-{}", std::process::id()));
+        let (src, folder) = (root.join("src"), root.join("dl"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = src.join("a.bin");
+        std::fs::write(&file, vec![7u8; 20_000]).unwrap();
+        let e = Engine::offline(folder.clone());
+        let meta = e.rt.block_on(async {
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let t = librqbit::create_torrent(&file, Default::default(), &spawner)
+                .await
+                .unwrap();
+            let opts = AddTorrentOptions {
+                list_only: true,
+                ..Default::default()
+            };
+            match e
+                .session
+                .add_torrent(AddTorrent::from_bytes(t.as_bytes().unwrap()), Some(opts))
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::ListOnly(meta) => meta,
+                _ => panic!("not listed"),
+            }
+        });
+        let reserved: Mutex<HashMap<usize, Reloading>> = Mutex::new(
+            (0..=4)
+                .map(|id| {
+                    (
+                        id,
+                        Reloading {
+                            name: String::new(),
+                            hash: String::new(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let s = Settings::default();
+        let started =
+            e.rt.block_on(start(
+                &e.session, &e.next_id, &s, meta, folder, None, true, &reserved,
+            ))
+            .unwrap();
+        assert!(
+            matches!(&started, Started::Added(id) if *id >= 5),
+            "{started:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A verify's remove/re-add gap has no torrent in the session; its row must still be there, or the window
+    /// drops the selection when the id disappears for one refresh.
+    #[test]
+    fn rows_lists_verify_gaps_and_pending_adds() {
+        let dir = std::env::temp_dir().join(format!("torrie-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Engine::offline(dir.clone());
+        e.verifying.lock().unwrap().insert(
+            42,
+            Reloading {
+                name: "Some Show".into(),
+                hash: "abc".into(),
+            },
+        );
+        let rows = e.rows();
+        let row = rows.iter().find(|r| r.id == 42).expect("verify gap row");
+        assert_eq!(row.state, State::Checking);
+        assert_eq!(row.name, "Some Show");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

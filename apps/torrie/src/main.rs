@@ -5,6 +5,7 @@ mod create;
 mod engine;
 mod field;
 mod format;
+mod fsm;
 mod macos;
 mod plugins;
 mod popover;
