@@ -130,6 +130,8 @@ pub struct Settings {
     /// At most `queue_size` downloads run at once; the rest wait paused, in [`QUEUE`] order.
     pub queue_enabled: bool,
     pub queue_size: usize,
+    /// RSS feeds whose new matching items are added (`rss.rs`).
+    pub rss_feeds: Vec<crate::rss::Feed>,
 }
 
 /// Light or dark mode; System follows macOS.
@@ -194,6 +196,7 @@ impl Default for Settings {
                 .into(),
             queue_enabled: false,
             queue_size: 5,
+            rss_feeds: Vec::new(),
         }
     }
 }

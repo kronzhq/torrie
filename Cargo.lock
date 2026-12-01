@@ -7660,6 +7660,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "resvg 0.49.0",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "tokio",

@@ -10,6 +10,7 @@ mod plugins;
 mod popover;
 mod prefs;
 mod rpc;
+mod rss;
 mod stream;
 mod theme;
 mod update;
@@ -231,6 +232,7 @@ fn main() {
     };
 
     rpc::start(&engine);
+    engine.runtime().spawn(rss::watch(engine.clone()));
     let e = engine.clone();
     std::thread::spawn(move || {
         loop {

@@ -97,6 +97,8 @@ pub const PLUGINS_TAB: usize = 4;
 enum Target {
     Builtin(Field),
     Plugin(String, String),
+    /// The new RSS feed's URL (false) or filter (true), not saved until it's added.
+    NewFeed(bool),
 }
 
 fn hhmm(minutes: u16) -> String {
@@ -134,6 +136,8 @@ pub struct Preferences {
     fields: Vec<Entity<TextField>>,
     /// Plugins' text settings, made as they're first shown; each commits when it loses focus.
     plugin_fields: Vec<(Target, Entity<TextField>)>,
+    /// A new RSS feed's URL and filter.
+    feed: [Entity<TextField>; 2],
     /// The field typed into, as of this render (for its outline).
     focused: Option<EntityId>,
     /// Read when the window opens and on Reload.
@@ -200,6 +204,10 @@ impl Preferences {
                 })
             })
             .collect();
+        let feed = [
+            cx.new(|cx| TextField::new("", "https://…/rss", cx).only(|_| true, 2000)),
+            cx.new(|cx| TextField::new("", "Words to match", cx).only(|_| true, 500)),
+        ];
         // Pick up theme files edited since launch.
         theme::apply(&settings, cx);
         Self {
@@ -207,6 +215,7 @@ impl Preferences {
             engine,
             fields,
             plugin_fields: vec![],
+            feed,
             focused: None,
             plugins: plugins::list(),
             tab,
@@ -235,6 +244,7 @@ impl Preferences {
     fn text_field(&self, target: &Target) -> Option<&Entity<TextField>> {
         match target {
             Target::Builtin(field) => Some(&self.fields[*field as usize]),
+            Target::NewFeed(filter) => Some(&self.feed[*filter as usize]),
             _ => (self.plugin_fields.iter()).find_map(|(t, f)| (t == target).then_some(f)),
         }
     }
@@ -250,6 +260,7 @@ impl Preferences {
                 .find(|s| s.key == *key)
                 .map(|s| plugins::text(&plugins::value(id, s, &self.settings)))
                 .unwrap_or_default(),
+            Target::NewFeed(_) => String::new(),
         }
     }
 
@@ -262,6 +273,9 @@ impl Preferences {
     }
 
     fn commit(&mut self, target: &Target, cx: &mut Context<Self>) {
+        if matches!(target, Target::NewFeed(_)) {
+            return; // kept until Add
+        }
         let Some(text) = self
             .text_field(target)
             .map(|f| f.read(cx).text().to_owned())
@@ -331,6 +345,7 @@ impl Preferences {
         cx: &mut Context<Self>,
     ) {
         match ev.keystroke.key.as_str() {
+            "enter" if matches!(target, Target::NewFeed(_)) => self.add_feed(cx),
             "enter" | "tab" => {}
             "escape" => self.show(target, cx),
             _ => return,
@@ -364,7 +379,9 @@ impl Preferences {
         let focused = self.focused == Some(input.entity_id());
         // Plugins' text settings are wider.
         let w = match (&target, suffix.is_empty()) {
-            (Target::Plugin(..) | Target::Builtin(Field::BlocklistUrl), _) => 200.,
+            (Target::Plugin(..) | Target::Builtin(Field::BlocklistUrl) | Target::NewFeed(_), _) => {
+                200.
+            }
             (_, true) => 92.,
             (_, false) => 120.,
         };
@@ -761,6 +778,24 @@ impl Preferences {
     }
 
     /// Asks for a folder and hands it to `chosen`.
+    /// Adds the feed typed in, if it's a web address, and clears the fields.
+    fn add_feed(&mut self, cx: &mut Context<Self>) {
+        let [url, filter] = self
+            .feed
+            .clone()
+            .map(|f| f.read(cx).text().trim().to_owned());
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        self.update(cx, |s| {
+            s.rss_feeds.retain(|f| f.url != url);
+            s.rss_feeds.push(crate::rss::Feed { url, filter });
+        });
+        for f in self.feed.clone() {
+            f.update(cx, |f, cx| f.set_text("", cx));
+        }
+    }
+
     fn choose_folder(
         &mut self,
         cx: &mut Context<Self>,
@@ -790,7 +825,8 @@ impl Render for Preferences {
         self.focused = (self
             .fields
             .iter()
-            .chain(self.plugin_fields.iter().map(|(_, f)| f)))
+            .chain(self.plugin_fields.iter().map(|(_, f)| f))
+            .chain(&self.feed))
         .find(|f| f.read(cx).focus_handle().is_focused(window))
         .map(|f| f.entity_id());
         // Follows `tab` wherever it's set (clicks, show_tab); set() is a no-op unless the target changes.
@@ -1226,8 +1262,54 @@ impl Render for Preferences {
                 &t,
             )
         };
+        let rss = || {
+            let feeds = s.rss_feeds.iter().enumerate().map(|(i, f)| {
+                let filter = if f.filter.is_empty() {
+                    "Every new item".into()
+                } else {
+                    format!("Titles with: {}", f.filter)
+                };
+                row(f.url.clone(), filter, &t).child(
+                    icon_button(("feed-remove", i), "x", &t)
+                        .tooltip(tip("Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update(cx, |s| _ = s.rss_feeds.remove(i))
+                        })),
+                )
+            });
+            section(
+                "RSS",
+                feeds
+                    .chain([
+                        row(
+                            "Add a feed",
+                            "New items are added as they appear, checked every 15 minutes",
+                            &t,
+                        )
+                        .child(self.input(
+                            Target::NewFeed(false),
+                            "",
+                            true,
+                            &t,
+                            cx,
+                        )),
+                        row(
+                            "Only titles with",
+                            "Words, in any case; empty takes every item",
+                            &t,
+                        )
+                        .child(self.input(Target::NewFeed(true), "", true, &t, cx))
+                        .child(
+                            button("feed-add", "Add", &t, false)
+                                .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
+                        ),
+                    ])
+                    .collect(),
+                &t,
+            )
+        };
         let body = match self.tab {
-            0 => vec![general(), transfers(), seeding()],
+            0 => vec![general(), transfers(), seeding(), rss()],
             1 => vec![self.appearance(&t, cx)],
             2 => bandwidth(),
             3 => vec![network()],
