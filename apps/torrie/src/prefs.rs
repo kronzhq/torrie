@@ -29,10 +29,11 @@ enum Field {
     AltBegin,
     AltEnd,
     RpcPort,
+    BlocklistUrl,
 }
 
 impl Field {
-    const ALL: [Field; 10] = [
+    const ALL: [Field; 11] = [
         Field::Port,
         Field::Peers,
         Field::Down,
@@ -43,6 +44,7 @@ impl Field {
         Field::AltBegin,
         Field::AltEnd,
         Field::RpcPort,
+        Field::BlocklistUrl,
     ];
 
     fn get(self, s: &Settings) -> String {
@@ -57,6 +59,7 @@ impl Field {
             Field::AltBegin => hhmm(s.alt_speed_begin),
             Field::AltEnd => hhmm(s.alt_speed_end),
             Field::RpcPort => s.rpc_port.to_string(),
+            Field::BlocklistUrl => s.blocklist_url.clone(),
         }
     }
 
@@ -74,6 +77,9 @@ impl Field {
             Field::AltBegin => s.alt_speed_begin = parse_time(text)?,
             Field::AltEnd => s.alt_speed_end = parse_time(text)?,
             Field::RpcPort => s.rpc_port = text.parse::<u16>().ok().filter(|&p| p > 0)?,
+            Field::BlocklistUrl => {
+                s.blocklist_url = Some(text.trim()).filter(|t| !t.is_empty())?.into()
+            }
         }
         Some(())
     }
@@ -167,7 +173,11 @@ impl Preferences {
         let fields: Vec<_> = (Field::ALL.iter())
             .map(|&field| {
                 cx.new(|cx| {
-                    let f = TextField::new(field.get(&settings), "", cx).right();
+                    let f = TextField::new(field.get(&settings), "", cx);
+                    if field == Field::BlocklistUrl {
+                        return f.only(|_| true, 2000);
+                    }
+                    let f = f.right();
                     match field {
                         Field::Ratio => f.only(|c| c.is_ascii_digit() || c == '.', 9),
                         Field::AltBegin | Field::AltEnd => {
@@ -350,7 +360,7 @@ impl Preferences {
         let focused = self.focused == Some(input.entity_id());
         // Plugins' text settings are wider.
         let w = match (&target, suffix.is_empty()) {
-            (Target::Plugin(..), _) => 200.,
+            (Target::Plugin(..) | Target::Builtin(Field::BlocklistUrl), _) => 200.,
             (_, true) => 92.,
             (_, false) => 120.,
         };
@@ -1115,6 +1125,28 @@ impl Render for Preferences {
                         &t,
                     )
                     .child(self.switch("lsd", s.lsd, &t, cx, |s, v| s.lsd = v)),
+                    row(
+                        "Block peers on a blocklist",
+                        match self.engine.blocklist_size() {
+                            0 => "Downloaded weekly; takes effect when Torrie restarts".into(),
+                            n => format!("{n} address ranges blocked"),
+                        },
+                        &t,
+                    )
+                    .child(self.switch(
+                        "blocklist",
+                        s.blocklist_enabled,
+                        &t,
+                        cx,
+                        |s, v| s.blocklist_enabled = v,
+                    )),
+                    row("Blocklist URL", "P2P format, plain or gzipped", &t).child(self.field(
+                        Field::BlocklistUrl,
+                        "",
+                        s.blocklist_enabled,
+                        &t,
+                        cx,
+                    )),
                     row(
                         "Remote control",
                         "Web remote and API for plugins, scripts and other apps",

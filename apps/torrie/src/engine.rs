@@ -123,6 +123,10 @@ pub struct Settings {
     pub utp: bool,
     pub dht: bool,
     pub lsd: bool,
+    /// Refuses peers on a P2P blocklist (plain or gzipped), downloaded from `blocklist_url` to
+    /// [`blocklist_path`]. Loaded at launch.
+    pub blocklist_enabled: bool,
+    pub blocklist_url: String,
 }
 
 /// Light or dark mode; System follows macOS.
@@ -182,6 +186,9 @@ impl Default for Settings {
             utp: true,
             dht: true,
             lsd: true,
+            blocklist_enabled: false,
+            blocklist_url: "https://github.com/Naunter/BT_BlockLists/raw/master/bt_blocklists.gz"
+                .into(),
         }
     }
 }
@@ -195,6 +202,14 @@ pub fn home() -> PathBuf {
 pub fn config_dir() -> PathBuf {
     home().join("Library/Application Support/Torrie")
 }
+
+/// The blocklist as last downloaded.
+fn blocklist_path() -> PathBuf {
+    config_dir().join("blocklist")
+}
+
+/// What only applies when Torrie starts.
+type Network = (u16, bool, bool, u16, bool, [bool; 4], Option<String>);
 
 impl Settings {
     fn path() -> PathBuf {
@@ -230,8 +245,7 @@ impl Settings {
         Ok(())
     }
 
-    /// What only applies when Torrie starts.
-    fn network(&self) -> (u16, bool, bool, u16, bool, [bool; 4]) {
+    fn network(&self) -> Network {
         (
             self.peer_port,
             self.port_forwarding,
@@ -239,6 +253,7 @@ impl Settings {
             self.rpc_port,
             self.rpc_lan,
             [self.random_port, self.utp, self.dht, self.lsd],
+            self.blocklist_enabled.then(|| self.blocklist_url.clone()),
         )
     }
 
@@ -420,7 +435,7 @@ pub struct Engine {
     session_dir: PathBuf,
     settings: Arc<Mutex<Settings>>,
     /// Port and RPC settings only apply when the session starts.
-    started_with: (u16, bool, bool, u16, bool, [bool; 4]),
+    started_with: Network,
 }
 
 impl Engine {
@@ -439,19 +454,26 @@ impl Engine {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        // The configured port first; if it's taken, let the OS pick.
-        let session = rt
-            .block_on(Session::new_with_opts(
+        // The configured port first; if it's taken, let the OS pick. Then the same without a blocklist that
+        // won't load, rather than not starting at all.
+        let errors: Arc<Mutex<Vec<String>>> = Default::default();
+        let port = settings.peer_port;
+        let mut res = Err(anyhow::anyhow!("no attempt"));
+        for (port, blocklist) in [(port, true), (0, true), (port, false), (0, false)] {
+            res = rt.block_on(Session::new_with_opts(
                 settings.download_dir.clone(),
-                options(&settings, settings.peer_port),
-            ))
-            .or_else(|_| {
-                rt.block_on(Session::new_with_opts(
-                    settings.download_dir.clone(),
-                    options(&settings, 0),
-                ))
-            })
-            .context("starting torrent session")?;
+                options(&settings, port, blocklist),
+            ));
+            match &res {
+                Ok(_) => break,
+                Err(e) if blocklist && settings.blocklist_enabled && port == 0 => report(
+                    &errors,
+                    format!("The blocklist couldn't be loaded, so no peers are blocked: {e:#}"),
+                ),
+                Err(_) => {}
+            }
+        }
+        let session = res.context("starting torrent session")?;
         let (stalls, kicks) = (Stalls::default(), Arc::new(Kicks::default()));
         rt.spawn(unstick(session.clone(), stalls.clone(), kicks.clone()));
         plugins::seed();
@@ -466,10 +488,10 @@ impl Engine {
             retries.clone(),
             kicks.clone(),
         ));
-        Ok(Self {
+        let engine = Self {
             rt,
             session,
-            errors: Default::default(),
+            errors,
             pending: Default::default(),
             reviews: Default::default(),
             duplicates: Default::default(),
@@ -485,7 +507,49 @@ impl Engine {
             session_dir,
             started_with,
             settings,
-        })
+        };
+        engine.refresh_blocklist(false);
+        Ok(engine)
+    }
+
+    /// Downloads the blocklist for the next launch: now with `force`, else when it's missing or a week old.
+    pub fn refresh_blocklist(&self, force: bool) {
+        let s = self.settings();
+        let path = blocklist_path();
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() < 7 * 86400));
+        if !s.blocklist_enabled || (fresh && !force) {
+            return;
+        }
+        self.run(async move {
+            let part = path.with_extension("part");
+            let out = tokio::process::Command::new("/usr/bin/curl")
+                .args([
+                    "-fsSL",
+                    "--proto",
+                    "=http,https,file",
+                    "--max-time",
+                    "300",
+                    "-o",
+                ])
+                .arg(&part)
+                .arg(&s.blocklist_url)
+                .output()
+                .await
+                .context("curl")?;
+            anyhow::ensure!(
+                out.status.success(),
+                "Downloading the blocklist failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            std::fs::rename(&part, &path).context("saving the blocklist")
+        });
+    }
+
+    /// Address ranges the blocklist loaded at launch holds; 0 without one.
+    pub fn blocklist_size(&self) -> usize {
+        self.session.blocklist.len()
     }
 
     pub fn settings(&self) -> Settings {
@@ -494,8 +558,13 @@ impl Engine {
 
     /// Applies what can change live (speed limits, ratio, folder for new torrents) and saves to disk.
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
+        let old = self.settings().network().6;
         if let Err(e) = update(&self.session, &self.settings, f) {
             self.report(format!("saving settings: {e:#}"));
+        }
+        let new = self.settings().network().6;
+        if new.is_some() && new != old {
+            self.refresh_blocklist(true);
         }
     }
 
@@ -1183,8 +1252,15 @@ pub fn trackers(h: &ManagedTorrent) -> Vec<String> {
     trackers
 }
 
-fn options(s: &Settings, port: u16) -> SessionOptions {
+/// With `blocklist`, loads the downloaded blocklist if it's on.
+fn options(s: &Settings, port: u16, blocklist: bool) -> SessionOptions {
+    let blocklist = (blocklist && s.blocklist_enabled)
+        .then(blocklist_path)
+        .filter(|p| p.exists())
+        .and_then(|p| url::Url::from_file_path(p).ok())
+        .map(String::from);
     SessionOptions {
+        blocklist_url: blocklist,
         fastresume: true,
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(config_dir().join("session")),
@@ -1637,6 +1713,25 @@ mod tests {
             "load, 10,001 totals                {:>7.0} µs",
             t.elapsed().as_micros()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The cached blocklist lives under "Application Support": its file URL must survive the space.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocklist_loads_from_a_path_with_spaces() {
+        let dir = std::env::temp_dir().join(format!("torrie bl {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("blocklist");
+        std::fs::write(&list, "Some ISP:1.2.3.0-1.2.3.255\nOther:5.6.7.8-5.6.7.8\n").unwrap();
+        let opts = SessionOptions {
+            dht: None,
+            listen: None,
+            blocklist_url: Some(url::Url::from_file_path(&list).unwrap().into()),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.clone(), opts).await.unwrap();
+        assert_eq!(session.blocklist.len(), 2);
+        session.stop().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

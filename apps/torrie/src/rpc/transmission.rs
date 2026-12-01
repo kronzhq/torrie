@@ -92,7 +92,15 @@ async fn handle(State(rpc): State<Arc<Rpc>>, headers: HeaderMap, body: Bytes) ->
 fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
     let e = &rpc.engine;
     Ok(match method {
-        "session-get" => only(session(&e.settings(), &rpc.session_id), args.get("fields")),
+        "session-get" => only(
+            session(&e.settings(), &rpc.session_id, e.blocklist_size()),
+            args.get("fields"),
+        ),
+        // Takes effect at the next launch, like a blocklist switched on.
+        "blocklist-update" => {
+            e.refresh_blocklist(true);
+            json!({ "blocklist-size": e.blocklist_size() })
+        }
         "session-set" => {
             let obj = args.as_object().context("arguments must be an object")?;
             if let Some(dir) = obj.get("download-dir").and_then(Value::as_str) {
@@ -171,7 +179,7 @@ fn only(all: Value, fields: Option<&Value>) -> Value {
     )
 }
 
-fn session(s: &Settings, sid: &str) -> Value {
+fn session(s: &Settings, sid: &str, blocklist_size: usize) -> Value {
     json!({
         // Clients parse the leading version number to check support.
         "version": format!("4.0.6 (Torrie {})", env!("CARGO_PKG_VERSION")),
@@ -202,6 +210,9 @@ fn session(s: &Settings, sid: &str) -> Value {
         "alt-speed-time-day": s.alt_speed_days,
         "seedRatioLimit": s.ratio_limit,
         "seedRatioLimited": s.ratio_limit_enabled,
+        "blocklist-enabled": s.blocklist_enabled,
+        "blocklist-url": s.blocklist_url,
+        "blocklist-size": blocklist_size,
         "units": {
             "speed-units": ["kB/s", "MB/s", "GB/s", "TB/s"], "speed-bytes": 1000,
             "size-units": ["kB", "MB", "GB", "TB"], "size-bytes": 1000,
@@ -251,6 +262,12 @@ fn session_set(s: &mut Settings, args: &Map<String, Value>) {
             }
             "seedRatioLimit" => s.ratio_limit = v.as_f64().unwrap_or(s.ratio_limit),
             "seedRatioLimited" => s.ratio_limit_enabled = b.unwrap_or(s.ratio_limit_enabled),
+            "blocklist-enabled" => s.blocklist_enabled = b.unwrap_or(s.blocklist_enabled),
+            "blocklist-url" => {
+                if let Some(u) = v.as_str().filter(|u| !u.is_empty()) {
+                    s.blocklist_url = u.into()
+                }
+            }
             _ => {}
         }
     }
