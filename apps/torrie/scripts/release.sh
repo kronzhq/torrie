@@ -7,7 +7,7 @@
 # version: edit Cargo.toml and commit first, since the release is built from (and tagged at) a clean HEAD.
 #
 #   apps/torrie/scripts/release.sh                  # full release
-#   NOTES=$'Faster lists\nFixes…' …release.sh       # shown under "What's new" in the update window
+#   NOTES=$'Faster lists\nFixes…' …release.sh       # the GitHub Release notes
 #   REPLACE=1 …release.sh                           # re-release the live version (copies already on it don't update)
 #
 # Nothing about the developer account lives in this repo. One-time setup on the release Mac:
