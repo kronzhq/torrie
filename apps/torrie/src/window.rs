@@ -37,6 +37,7 @@ actions!(
         VerifyLocalData,
         AskForMorePeers,
         CopyMagnetLink,
+        MoveData,
         ToggleInspector,
         SelectNext,
         SelectPrev,
@@ -677,6 +678,27 @@ impl MainWindow {
         if let Some(r) = self.selected_row().filter(|r| can_reannounce(r)) {
             self.engine.reannounce(r.id);
         }
+    }
+
+    fn move_data(&mut self, _: &MoveData, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_row().filter(|r| can_verify(r)).map(|r| r.id) else {
+            return;
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Move Here".into()),
+        });
+        let engine = self.engine.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(mut paths))) = paths.await
+                && let Some(dir) = paths.pop()
+            {
+                engine.relocate(id, dir, true);
+            }
+        })
+        .detach();
     }
 
     fn copy_magnet_link(&mut self, _: &CopyMagnetLink, _: &mut Window, cx: &mut Context<Self>) {
@@ -1386,6 +1408,11 @@ impl MainWindow {
                             .truncate()
                             .child(d.folder.display().to_string()),
                     )
+                    .when(can_verify(r), |d| {
+                        d.child(button("move", "Move…", t, false).on_click(
+                            cx.listener(|this, _, w, cx| this.move_data(&MoveData, w, cx)),
+                        ))
+                    })
                     .child(
                         icon_button("reveal", "folder", t)
                             .tooltip(tip("Show in Finder"))
@@ -1886,6 +1913,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::verify_local_data))
             .on_action(cx.listener(Self::ask_for_more_peers))
             .on_action(cx.listener(Self::copy_magnet_link))
+            .on_action(cx.listener(Self::move_data))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_selection(1, cx)))

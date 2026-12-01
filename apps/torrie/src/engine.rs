@@ -938,10 +938,20 @@ impl Engine {
         });
     }
 
-    /// Re-checks every piece on disk. librqbit only re-hashes a torrent
-    /// it adds without saved progress, so this removes it (keeping files and saved progress is dropped with it)
-    /// and re-adds it under the same id with the same folder, files, trackers and paused state.
+    /// Re-checks every piece on disk.
     pub fn verify(&self, id: usize) {
+        self.reload(id, None);
+    }
+
+    /// Moves a torrent's data into `dir` (without `move_files`, uses a copy already there), then re-checks it there.
+    pub fn relocate(&self, id: usize, dir: PathBuf, move_files: bool) {
+        self.reload(id, Some((dir, move_files)));
+    }
+
+    /// librqbit only re-hashes a torrent it adds without saved progress, and can't change a torrent's folder, so
+    /// this removes it (keeping files; saved progress is dropped with it) and re-adds it under the same id with the
+    /// same files, trackers and paused state, in its folder or, moving its data first, in `to`.
+    fn reload(&self, id: usize, to: Option<(PathBuf, bool)>) {
         let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) else {
             return;
         };
@@ -966,9 +976,27 @@ impl Engine {
         );
         self.run(async move {
             let res = async {
-                let opts = AddTorrentOptions {
+                let out = h.output_folder().to_owned();
+                let files: Vec<PathBuf> = h.with_metadata(|m| {
+                    m.file_infos.iter().map(|f| f.relative_filename.clone()).collect()
+                })?;
+                let (moves, folder) = match &to {
+                    Some((dir, move_files)) => {
+                        let (moves, folder) = move_plan(&out, &name, &files, dir);
+                        (if *move_files { moves } else { vec![] }, folder)
+                    }
+                    None => (vec![], out.clone()),
+                };
+                if to.is_some() && folder == out {
+                    return Ok(());
+                }
+                let moves: Vec<_> = moves.into_iter().filter(|(from, _)| from.exists()).collect();
+                for (_, dest) in &moves {
+                    anyhow::ensure!(!dest.exists(), "“{}” is already there", dest.display());
+                }
+                let mut opts = AddTorrentOptions {
                     overwrite: true,
-                    output_folder: Some(h.output_folder().to_string_lossy().into_owned()),
+                    output_folder: Some(folder.to_string_lossy().into_owned()),
                     only_files: h.only_files(),
                     trackers: Some(h.shared().trackers.iter().map(|u| u.to_string()).collect()),
                     peer_limit: Some(s.peer_limit_per_torrent),
@@ -978,11 +1006,32 @@ impl Engine {
                 };
                 let bytes = h.with_metadata(|m| m.torrent_bytes.clone())?;
                 session.delete(TorrentIdOrHash::Id(id), false).await?;
+                // `mv` copies across volumes. If it fails, the torrent goes back where it was.
+                let mut failed = None;
+                for (from, dest) in &moves {
+                    if let Some(parent) = dest.parent() {
+                        _ = std::fs::create_dir_all(parent);
+                    }
+                    let mv = tokio::process::Command::new("/bin/mv")
+                        .arg(from)
+                        .arg(dest)
+                        .output()
+                        .await;
+                    if let Err(e) = mv.map_err(anyhow::Error::from).and_then(|o| {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                        anyhow::ensure!(o.status.success(), "{err}");
+                        Ok(())
+                    }) {
+                        failed = Some(e.context(format!("Moving “{name}”")));
+                        opts.output_folder = Some(out.to_string_lossy().into_owned());
+                        break;
+                    }
+                }
                 session
                     .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
                     .await
                     .with_context(|| format!("“{name}” was removed for verifying and couldn't be re-added; open it again"))?;
-                Ok(())
+                failed.map_or(Ok(()), Err)
             }
             .await;
             verifying.lock().unwrap().remove(&id);
@@ -1143,6 +1192,26 @@ fn report(errors: &Mutex<Vec<String>>, e: String) {
     let mut errors = errors.lock().unwrap();
     if !errors.contains(&e) {
         errors.push(e);
+    }
+}
+
+/// What moving a torrent with output folder `out` into `dir` moves, as (from, to) paths, and its new output folder.
+/// A torrent with its own folder moves that folder; a single file moves on its own.
+fn move_plan(
+    out: &Path,
+    name: &str,
+    files: &[PathBuf],
+    dir: &Path,
+) -> (Vec<(PathBuf, PathBuf)>, PathBuf) {
+    let base = plugins::torrent_dir(out, name);
+    match out.strip_prefix(&base) {
+        Ok(sub) if !sub.as_os_str().is_empty() => {
+            (vec![(out.to_owned(), dir.join(sub))], dir.join(sub))
+        }
+        _ => (
+            files.iter().map(|f| (out.join(f), dir.join(f))).collect(),
+            dir.to_owned(),
+        ),
     }
 }
 
@@ -1733,6 +1802,77 @@ mod tests {
         assert_eq!(session.blocklist.len(), 2);
         session.stop().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A seeded single-file torrent moves to another folder and keeps its id and data.
+    #[test]
+    fn relocate_moves_data() {
+        let root = std::env::temp_dir().join(format!("torrie-move-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to dir"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let file = from.join("a.bin");
+        std::fs::write(&file, vec![7u8; 100_000]).unwrap();
+        let e = Engine::offline(from.clone());
+        let id = e.rt.block_on(async {
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let t = librqbit::create_torrent(&file, Default::default(), &spawner)
+                .await
+                .unwrap();
+            let opts = AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(from.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            match e
+                .session
+                .add_torrent(AddTorrent::from_bytes(t.as_bytes().unwrap()), Some(opts))
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::Added(id, _) => id,
+                _ => panic!("not added"),
+            }
+        });
+        let wait = |done: &dyn Fn() -> bool| {
+            for _ in 0..100 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("timed out");
+        };
+        let ready = || {
+            e.session
+                .get(TorrentIdOrHash::Id(id))
+                .is_some_and(|h| matches!(h.stats().state, TorrentStatsState::Live))
+        };
+        wait(&ready);
+        e.relocate(id, to.clone(), true);
+        wait(&|| e.verifying.lock().unwrap().is_empty() && ready());
+        assert!(e.errors.lock().unwrap().is_empty(), "{:?}", e.errors);
+        assert!(!file.exists() && to.join("a.bin").exists());
+        let h = e.session.get(TorrentIdOrHash::Id(id)).unwrap();
+        assert_eq!(h.output_folder(), to);
+        assert!(h.stats().finished);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn moves_a_folder_or_a_file() {
+        let p = PathBuf::from;
+        let (moves, folder) = move_plan(
+            &p("/dl/Show"),
+            "Show",
+            &[p("a.mkv"), p("sub/b.srt")],
+            &p("/new"),
+        );
+        assert_eq!(moves, vec![(p("/dl/Show"), p("/new/Show"))]);
+        assert_eq!(folder, p("/new/Show"));
+        let (moves, folder) = move_plan(&p("/dl"), "x.iso", &[p("x.iso")], &p("/new"));
+        assert_eq!(moves, vec![(p("/dl/x.iso"), p("/new/x.iso"))]);
+        assert_eq!(folder, p("/new"));
     }
 
     #[test]

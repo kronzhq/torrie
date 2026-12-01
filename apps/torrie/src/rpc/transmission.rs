@@ -142,6 +142,20 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
             ids(e, args).into_iter().for_each(|i| e.verify(i.id()));
             json!({})
         }
+        "torrent-set-location" => {
+            let dir = args
+                .get("location")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let dir = dir
+                .filter(|d| d.is_absolute())
+                .context("location must be an absolute path")?;
+            let move_files = args.get("move").and_then(Value::as_bool).unwrap_or(false);
+            for i in ids(e, args) {
+                e.relocate(i.id(), dir.clone(), move_files);
+            }
+            json!({})
+        }
         "torrent-reannounce" => {
             ids(e, args).into_iter().for_each(|i| e.reannounce(i.id()));
             json!({})
