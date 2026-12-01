@@ -170,11 +170,19 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
                 .for_each(|i| e.remove(i.id(), delete));
             json!({})
         }
-        // Download managers send per-torrent seeding limits, labels and queue moves; Torrie has no
-        // per-torrent equivalents, and failing would fail their grab.
-        // Accepted and ignored; map `files-wanted`/`labels` if a remote needs them.
-        "torrent-set" | "queue-move-top" | "queue-move-up" | "queue-move-down"
-        | "queue-move-bottom" => json!({}),
+        "queue-move-top" | "queue-move-up" | "queue-move-down" | "queue-move-bottom" => {
+            let hashes = (ids(e, args).into_iter())
+                .filter_map(|i| match i {
+                    Item::Torrent(_, h) => Some(h.info_hash().as_string()),
+                    Item::Magnet(..) => None,
+                })
+                .collect();
+            crate::engine::queue_move(&hashes, &method["queue-move-".len()..]);
+            json!({})
+        }
+        // Download managers send per-torrent seeding limits and labels; Torrie has no per-torrent equivalents,
+        // and failing would fail their grab. Accepted and ignored.
+        "torrent-set" => json!({}),
         _ => bail!("method name not recognized"),
     })
 }
@@ -224,6 +232,8 @@ fn session(s: &Settings, sid: &str, blocklist_size: usize) -> Value {
         "alt-speed-time-day": s.alt_speed_days,
         "seedRatioLimit": s.ratio_limit,
         "seedRatioLimited": s.ratio_limit_enabled,
+        "download-queue-enabled": s.queue_enabled,
+        "download-queue-size": s.queue_size,
         "blocklist-enabled": s.blocklist_enabled,
         "blocklist-url": s.blocklist_url,
         "blocklist-size": blocklist_size,
@@ -277,6 +287,8 @@ fn session_set(s: &mut Settings, args: &Map<String, Value>) {
             "seedRatioLimit" => s.ratio_limit = v.as_f64().unwrap_or(s.ratio_limit),
             "seedRatioLimited" => s.ratio_limit_enabled = b.unwrap_or(s.ratio_limit_enabled),
             "blocklist-enabled" => s.blocklist_enabled = b.unwrap_or(s.blocklist_enabled),
+            "download-queue-enabled" => s.queue_enabled = b.unwrap_or(s.queue_enabled),
+            "download-queue-size" => s.queue_size = n.map_or(s.queue_size, |n| n as usize),
             "blocklist-url" => {
                 if let Some(u) = v.as_str().filter(|u| !u.is_empty()) {
                     s.blocklist_url = u.into()
@@ -408,6 +420,7 @@ fn torrent_get(e: &Engine, args: &Value) -> Value {
 fn status(s: St) -> u8 {
     match s {
         St::Paused | St::Error => 0,
+        St::Queued => 3,
         St::Checking => 2,
         St::Metadata | St::Downloading => 4,
         St::Seeding => 6,
@@ -431,7 +444,8 @@ fn field(name: &str, h: Option<&ManagedTorrent>, r: &Row, hash: &str, dir: &Path
         "totalSize" | "sizeWhenDone" => json!(r.total),
         "leftUntilDone" => json!(left),
         "haveValid" | "downloadedEver" => json!(r.done),
-        "haveUnchecked" | "corruptEver" | "queuePosition" | "bandwidthPriority" => json!(0),
+        "queuePosition" => json!(crate::engine::queue_position(hash).unwrap_or(0)),
+        "haveUnchecked" | "corruptEver" | "bandwidthPriority" => json!(0),
         "uploadedEver" => json!(r.uploaded),
         "uploadRatio" => json!(r.ratio()),
         "eta" => json!(rpc::eta(r).map_or(-1, |s| s as i64)),

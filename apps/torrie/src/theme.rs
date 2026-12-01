@@ -40,6 +40,10 @@ pub fn load_fonts(cx: &App) {
 /// Phosphor icons (MIT), regular weight, 256×256 fills.
 const ICONS: &[(&str, &str)] = &[
     (
+        "clock",
+        r#"<path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z"/>"#,
+    ),
+    (
         "play",
         r#"<path d="M232.4,114.49,88.32,26.35a16,16,0,0,0-16.2-.3A15.86,15.86,0,0,0,64,39.87V216.13A15.94,15.94,0,0,0,80,232a16.07,16.07,0,0,0,8.36-2.35L232.4,141.51a15.81,15.81,0,0,0,0-27ZM80,215.94V40l143.83,88Z"/>"#,
     ),
@@ -522,7 +526,7 @@ impl Theme {
             State::Downloading => self.down,
             State::Seeding => self.up,
             State::Metadata | State::Checking => self.checking,
-            State::Paused => self.paused,
+            State::Paused | State::Queued => self.paused,
             State::Error => self.error,
         }
     }
@@ -660,6 +664,7 @@ pub fn state_icon(s: State) -> &'static str {
         State::Metadata => "magnet",
         State::Checking => "refresh",
         State::Paused => "pause",
+        State::Queued => "clock",
         State::Error => "alert",
     }
 }

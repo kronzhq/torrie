@@ -211,14 +211,14 @@ const moving = t => t.download_rate >= 1 || t.upload_rate >= 1;
 const FILTERS = [
   ['All Transfers', 'layers', () => true],
   ['Active', 'activity', t => t.state === 'metadata' || t.state === 'checking' || moving(t)],
-  ['Downloading', 'arrow-down', t => ['metadata', 'downloading', 'checking'].includes(t.state)],
+  ['Downloading', 'arrow-down', t => ['metadata', 'downloading', 'checking', 'queued'].includes(t.state)],
   ['Seeding', 'arrow-up', t => t.state === 'seeding'],
   ['Paused', 'pause', t => t.state === 'paused'],
   ['Errors', 'alert', t => t.state === 'error'],
 ];
 const STATE = {
   downloading: ['arrow-down', 'down'], seeding: ['arrow-up', 'up'], metadata: ['magnet', 'checking'],
-  checking: ['refresh', 'checking'], paused: ['pause', 'paused'], error: ['alert', 'error'],
+  checking: ['refresh', 'checking'], paused: ['pause', 'paused'], queued: ['pause', 'paused'], error: ['alert', 'error'],
 };
 
 function bytes(n) {
@@ -241,6 +241,7 @@ function stateLabel(t) {
     case 'metadata': return 'Fetching metadata from peers';
     case 'checking': return 'Checking existing data';
     case 'paused': return 'Paused';
+    case 'queued': return 'Waiting in the download queue';
     case 'downloading': return t.peers ? `Downloading from ${t.peers} peers` : 'Looking for peers';
     default: return `Seeding to ${t.peers} peers`;
   }
@@ -257,7 +258,7 @@ let torrents = [], filter = 0;
 
 function row(t) {
   const [glyph, color] = STATE[t.state] || STATE.paused;
-  const resumable = t.state === 'paused' || t.state === 'error';
+  const resumable = ['paused', 'queued', 'error'].includes(t.state);
   const action = (act, icon, label) =>
     `<button class="icon" data-act="${act}" data-id="${t.id}" title="${label}" aria-label="${label}">${svg(icon)}</button>`;
   return `<div class="row ${t.state}" style="--c: var(--${color}); --p: ${(t.progress * 100).toFixed(2)}%">

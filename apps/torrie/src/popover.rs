@@ -122,6 +122,7 @@ fn detail(r: &Row) -> String {
         State::Checking => "Checking".into(),
         State::Seeding => fmt_speed(r.up_bps),
         State::Paused => "Paused".into(),
+        State::Queued => "Queued".into(),
         State::Error => "Error".into(),
         _ => eta(r).unwrap_or_else(|| pct(r.fraction())),
     }

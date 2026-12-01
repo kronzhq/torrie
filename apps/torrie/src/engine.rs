@@ -127,6 +127,9 @@ pub struct Settings {
     /// [`blocklist_path`]. Loaded at launch.
     pub blocklist_enabled: bool,
     pub blocklist_url: String,
+    /// At most `queue_size` downloads run at once; the rest wait paused, in [`QUEUE`] order.
+    pub queue_enabled: bool,
+    pub queue_size: usize,
 }
 
 /// Light or dark mode; System follows macOS.
@@ -189,6 +192,8 @@ impl Default for Settings {
             blocklist_enabled: false,
             blocklist_url: "https://github.com/Naunter/BT_BlockLists/raw/master/bt_blocklists.gz"
                 .into(),
+            queue_enabled: false,
+            queue_size: 5,
         }
     }
 }
@@ -271,6 +276,7 @@ impl Settings {
         self.peer_port = self.peer_port.max(1);
         self.rpc_port = self.rpc_port.max(1);
         self.peer_limit_per_torrent = self.peer_limit_per_torrent.clamp(1, 1000);
+        self.queue_size = self.queue_size.clamp(1, 100);
         self.ratio_limit = (self.ratio_limit.clamp(0.01, 100.0) * 100.0).round() / 100.0;
         self.alt_speed_begin = self.alt_speed_begin.min(24 * 60 - 1);
         self.alt_speed_end = self.alt_speed_end.min(24 * 60 - 1);
@@ -478,6 +484,7 @@ impl Engine {
         rt.spawn(unstick(session.clone(), stalls.clone(), kicks.clone()));
         plugins::seed();
         load_uploaded();
+        load_queue();
         let started_with = settings.network();
         let session_dir = settings.download_dir.clone();
         let settings = Arc::new(Mutex::new(settings));
@@ -487,6 +494,7 @@ impl Engine {
             settings.clone(),
             retries.clone(),
             kicks.clone(),
+            stalls.clone(),
         ));
         let engine = Self {
             rt,
@@ -906,6 +914,10 @@ impl Engine {
         if self.is_pending(id) {
             return;
         }
+        // By hand, a queued download starts now, or stays paused and out of the queue.
+        if let Some(h) = self.session.get(TorrentIdOrHash::Id(id)) {
+            unqueue(&h.info_hash().as_string());
+        }
         // Pausing hands the torrent to the user; resuming by hand starts automatic retries over. Stopping a
         // failed torrent (from a remote; the window offers Retry) stops its automatic retries too.
         let errored = self
@@ -1070,6 +1082,7 @@ impl Engine {
                 .delete(TorrentIdOrHash::Id(id), delete_files)
                 .await?;
             UPLOADED.lock().unwrap().remove(&h.info_hash().as_string());
+            unqueue(&h.info_hash().as_string());
             Ok(())
         });
     }
@@ -1226,6 +1239,12 @@ async fn start(
     paused: bool,
 ) -> anyhow::Result<Option<usize>> {
     let folder = folder.to_string_lossy().into_owned();
+    // A full queue: the download waits its turn, paused, until `watch` starts it.
+    let queue = !paused && s.queue_enabled && {
+        let stats: Vec<_> = session.with_torrents(|it| it.map(|(id, h)| (id, h.stats())).collect());
+        busy(stats.iter().map(|(id, st)| (*id, st)), &HashSet::new()) >= s.queue_size
+    };
+    let paused = paused || queue;
     loop {
         // librqbit's JSON persistence hands out "highest saved id + 1", so concurrent adds collide
         // and all but one come back as AlreadyManaged. Hand out ids ourselves.
@@ -1251,6 +1270,11 @@ async fn start(
             // The id belonged to a torrent still being restored from disk; try the next one.
             AddTorrentResponse::AlreadyManaged(_, h) if h.info_hash() != meta.info_hash => continue,
             AddTorrentResponse::Added(id, h) => {
+                if queue {
+                    let mut q = QUEUE.lock().unwrap();
+                    q.push(h.info_hash().as_string());
+                    save_queue(&q);
+                }
                 plugins::run(plugins::ADDED, id, &h, s);
                 return Ok(None);
             }
@@ -1484,6 +1508,116 @@ fn retry_due(
     due
 }
 
+/// Downloads using a slot of the download queue: running or checking, unfinished, and not `stalled` (no progress
+/// for minutes, so a dead torrent doesn't hold up the line).
+fn busy<'a>(
+    torrents: impl Iterator<Item = (usize, &'a librqbit::TorrentStats)>,
+    stalled: &HashSet<usize>,
+) -> usize {
+    torrents
+        .filter(|(id, st)| {
+            !st.finished
+                && matches!(
+                    st.state,
+                    TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
+                )
+                && !stalled.contains(id)
+        })
+        .count()
+}
+
+/// Downloads waiting for a slot in the download queue, by info hash, first in line first. They wait paused.
+static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn queue_path() -> PathBuf {
+    config_dir().join("queue.json")
+}
+
+fn load_queue() {
+    *QUEUE.lock().unwrap() = std::fs::read(queue_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+}
+
+fn save_queue(q: &[String]) {
+    let res = serde_json::to_vec(q)
+        .map_err(Into::into)
+        .and_then(|b| std::fs::write(queue_path(), b));
+    if let Err(e) = res {
+        eprintln!("Torrie: saving the download queue: {e}");
+    }
+}
+
+/// Whether a torrent waits in the download queue.
+pub fn queued(hash: &str) -> bool {
+    QUEUE.lock().unwrap().iter().any(|h| h == hash)
+}
+
+/// 1-based place in the download queue.
+pub fn queue_position(hash: &str) -> Option<usize> {
+    QUEUE
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|h| h == hash)
+        .map(|i| i + 1)
+}
+
+fn unqueue(hash: &str) {
+    let mut q = QUEUE.lock().unwrap();
+    if let Some(i) = q.iter().position(|h| h == hash) {
+        q.remove(i);
+        save_queue(&q);
+    }
+}
+
+/// Moves queued torrents to the `top`, `up` one, `down` one or to the `bottom` of the line.
+pub fn queue_move(hashes: &HashSet<String>, how: &str) {
+    let mut q = QUEUE.lock().unwrap();
+    shift(&mut q, hashes, how);
+    save_queue(&q);
+}
+
+fn shift(q: &mut [String], hashes: &HashSet<String>, how: &str) {
+    let hit = |h: &String| hashes.contains(h);
+    match how {
+        "top" => q.sort_by_key(|h| !hit(h)),
+        "bottom" => q.sort_by_key(hit),
+        "up" => {
+            for i in 1..q.len() {
+                if hit(&q[i]) && !hit(&q[i - 1]) {
+                    q.swap(i, i - 1);
+                }
+            }
+        }
+        "down" => {
+            for i in (0..q.len().saturating_sub(1)).rev() {
+                if hit(&q[i]) && !hit(&q[i + 1]) {
+                    q.swap(i, i + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Takes up to `free` hashes off the front of the queue that are paused (`paused(hash)` is `Some(true)`), to
+/// start. Drops ones that started some other way (`Some(false)`); keeps ones not in the session (`None`: mid-verify
+/// or move).
+fn dequeue(q: &mut Vec<String>, free: usize, paused: impl Fn(&str) -> Option<bool>) -> Vec<String> {
+    let mut next = vec![];
+    q.retain(|h| match paused(h) {
+        Some(false) => false,
+        Some(true) if next.len() < free => {
+            next.push(h.clone());
+            false
+        }
+        _ => true,
+    });
+    next
+}
+
 pub fn local_now() -> libc::tm {
     // SAFETY: localtime_r only writes into `tm`, and an all-zero tm is a valid value.
     unsafe {
@@ -1567,6 +1701,7 @@ async fn watch(
     settings: Arc<Mutex<Settings>>,
     retries: Retries,
     kicks: Arc<Kicks>,
+    stalls: Stalls,
 ) {
     let mut downloading: HashSet<usize> = HashSet::new();
     // Stopped once, or past the limit when first seen (resumed by hand before a relaunch): left seeding.
@@ -1625,6 +1760,40 @@ async fn watch(
                 .ok();
         } else if !awake {
             caffeinate = None;
+        }
+
+        // The download queue: the next in line start while fewer than `queue_size` downloads use a slot.
+        let limit = if s.queue_enabled {
+            s.queue_size
+        } else {
+            usize::MAX
+        };
+        let stalled: HashSet<usize> = (stalls.lock().unwrap().iter())
+            .filter(|(_, st)| st.2 > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let free =
+            limit.saturating_sub(busy(torrents.iter().map(|(id, _, st)| (*id, st)), &stalled));
+        let paused: HashMap<String, bool> = (torrents.iter())
+            .map(|(_, h, st)| {
+                let p = matches!(st.state, TorrentStatsState::Paused);
+                (h.info_hash().as_string(), p)
+            })
+            .collect();
+        let next = {
+            let mut q = QUEUE.lock().unwrap();
+            let before = q.len();
+            let next = dequeue(&mut q, free, |h| paused.get(h).copied());
+            if q.len() != before {
+                save_queue(&q);
+            }
+            next
+        };
+        for (_, h, _) in torrents
+            .iter()
+            .filter(|(_, h, _)| next.contains(&h.info_hash().as_string()))
+        {
+            _ = session.unpause(h).await;
         }
 
         let ids: HashSet<usize> = torrents.iter().map(|(id, ..)| *id).collect();
@@ -1898,6 +2067,29 @@ mod tests {
         }
         assert!(done(), "{:?}", e.errors);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn queue_lines_up() {
+        let mut q: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let set = |hs: &[&str]| hs.iter().map(|h| h.to_string()).collect::<HashSet<_>>();
+        shift(&mut q, &set(&["c"]), "top");
+        assert_eq!(q, ["c", "a", "b", "d"]);
+        shift(&mut q, &set(&["c", "b"]), "bottom");
+        assert_eq!(q, ["a", "d", "c", "b"]);
+        shift(&mut q, &set(&["c"]), "up");
+        assert_eq!(q, ["a", "c", "d", "b"]);
+        shift(&mut q, &set(&["a"]), "down");
+        assert_eq!(q, ["c", "a", "d", "b"]);
+        // c started by hand, a mid-verify, d and b paused: one slot starts d, b keeps waiting.
+        let state = |h: &str| match h {
+            "c" => Some(false),
+            "a" => None,
+            _ => Some(true),
+        };
+        assert_eq!(dequeue(&mut q, 1, state), ["d"]);
+        assert_eq!(q, ["a", "b"]);
+        assert!(dequeue(&mut q, 0, state).is_empty());
     }
 
     #[test]

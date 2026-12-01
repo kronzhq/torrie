@@ -115,7 +115,7 @@ impl Filter {
             Filter::Active => r.active(),
             Filter::Downloading => matches!(
                 r.state,
-                State::Metadata | State::Downloading | State::Checking
+                State::Metadata | State::Downloading | State::Checking | State::Queued
             ),
             Filter::Seeding => r.state == State::Seeding,
             Filter::Paused => r.state == State::Paused,
@@ -1210,6 +1210,7 @@ impl MainWindow {
                                 .tooltip(tip(match r.state {
                                     State::Error => "Retry",
                                     State::Paused => "Resume",
+                                    State::Queued => "Start Now",
                                     _ => "Pause",
                                 }))
                                 .on_click(cx.listener(move |this, _, _, cx| {

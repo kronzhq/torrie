@@ -30,10 +30,11 @@ enum Field {
     AltEnd,
     RpcPort,
     BlocklistUrl,
+    QueueSize,
 }
 
 impl Field {
-    const ALL: [Field; 11] = [
+    const ALL: [Field; 12] = [
         Field::Port,
         Field::Peers,
         Field::Down,
@@ -45,6 +46,7 @@ impl Field {
         Field::AltEnd,
         Field::RpcPort,
         Field::BlocklistUrl,
+        Field::QueueSize,
     ];
 
     fn get(self, s: &Settings) -> String {
@@ -60,6 +62,7 @@ impl Field {
             Field::AltEnd => hhmm(s.alt_speed_end),
             Field::RpcPort => s.rpc_port.to_string(),
             Field::BlocklistUrl => s.blocklist_url.clone(),
+            Field::QueueSize => s.queue_size.to_string(),
         }
     }
 
@@ -77,6 +80,7 @@ impl Field {
             Field::AltBegin => s.alt_speed_begin = parse_time(text)?,
             Field::AltEnd => s.alt_speed_end = parse_time(text)?,
             Field::RpcPort => s.rpc_port = text.parse::<u16>().ok().filter(|&p| p > 0)?,
+            Field::QueueSize => s.queue_size = text.parse::<usize>().ok()?,
             Field::BlocklistUrl => {
                 s.blocklist_url = Some(text.trim()).filter(|t| !t.is_empty())?.into()
             }
@@ -931,6 +935,19 @@ impl Render for Preferences {
                         &t,
                         cx,
                         |s, v| s.watch_enabled = v,
+                    )),
+                    row(
+                        "Download queue",
+                        "Downloads at once; new ones wait their turn",
+                        &t,
+                    )
+                    .child(self.field(Field::QueueSize, "", s.queue_enabled, &t, cx))
+                    .child(self.switch(
+                        "queue",
+                        s.queue_enabled,
+                        &t,
+                        cx,
+                        |s, v| s.queue_enabled = v,
                     )),
                     row("Peers per torrent", "Applies to newly added torrents", &t)
                         .child(self.field(Field::Peers, "", true, &t, cx)),

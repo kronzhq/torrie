@@ -42,6 +42,8 @@ pub enum State {
     Downloading,
     Seeding,
     Paused,
+    /// Paused, waiting its turn in the download queue.
+    Queued,
     Error,
 }
 
@@ -71,8 +73,10 @@ impl Row {
     pub fn new(id: usize, h: &ManagedTorrent) -> Self {
         let st = h.stats();
         let live = st.live.as_ref();
+        let hash = h.info_hash().as_string();
         let state = match st.state {
             TorrentStatsState::Initializing { .. } => State::Checking,
+            TorrentStatsState::Paused if crate::engine::queued(&hash) => State::Queued,
             TorrentStatsState::Paused => State::Paused,
             TorrentStatsState::Error => State::Error,
             TorrentStatsState::Live if st.finished => State::Seeding,
@@ -86,7 +90,7 @@ impl Row {
             error: st.error.clone(),
             done: st.progress_bytes,
             total: st.total_bytes,
-            uploaded: crate::engine::uploaded(&h.info_hash().as_string(), st.uploaded_bytes),
+            uploaded: crate::engine::uploaded(&hash, st.uploaded_bytes),
             down_bps: live.map_or(0.0, |l| l.download_speed.mbps * MIB),
             up_bps: live.map_or(0.0, |l| l.upload_speed.mbps * MIB),
             peers_live: live.map_or(0, |l| l.snapshot.peer_stats.live),
@@ -139,7 +143,7 @@ impl Row {
 
     /// Paused, or errored: librqbit restarts an errored torrent (re-checking its data) on resume.
     pub fn resumable(&self) -> bool {
-        matches!(self.state, State::Paused | State::Error)
+        matches!(self.state, State::Paused | State::Queued | State::Error)
     }
 
     pub fn active(&self) -> bool {
@@ -223,6 +227,7 @@ pub fn state_label(r: &Row) -> String {
         State::Metadata => "Fetching metadata from peers".into(),
         State::Checking => "Checking existing data".into(),
         State::Paused => "Paused".into(),
+        State::Queued => "Waiting in the download queue".into(),
         State::Downloading if r.peers_live == 0 => {
             format!("Looking for peers ({} known)", r.peers_seen)
         }
