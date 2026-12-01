@@ -1094,6 +1094,8 @@ impl MainWindow {
         let id = r.id;
         let paused = r.resumable();
         let selected = self.selected == Some(id);
+        // A selected row is filled with `elevated`, the bars' usual track.
+        let track = t.track_on(if selected { t.elevated } else { t.surface });
         let color = t.state(r.state);
         let appear = self.appear.get(&id).map(Tween::value);
         let glyph = icon(state_icon(r.state), px(16.), color);
@@ -1159,9 +1161,9 @@ impl MainWindow {
                             .child(speed_slot(speed_label("arrow-up", r.up_bps, t.up, t))),
                     )
                     .child(if r.state == State::Metadata {
-                        busy_bar(&id.to_string(), color, t, px(5.))
+                        busy_bar(&id.to_string(), color, track, t, px(5.))
                     } else {
-                        progress_bar(self.bar(r), color, t, px(5.)).into_any_element()
+                        progress_bar(self.bar(r), color, track, px(5.)).into_any_element()
                     })
                     .child(
                         div()
@@ -1292,7 +1294,7 @@ impl MainWindow {
                             .child(div().flex_1())
                             .child(pill(format!("{:?}", r.state), color, t).mb_1()),
                     )
-                    .child(progress_bar(self.bar(r), color, t, px(6.))),
+                    .child(progress_bar(self.bar(r), color, t.elevated, px(6.))),
             )
             .child(
                 // One silhouette: the selected fill slides inside the track, concentric with its corners.
@@ -1643,7 +1645,7 @@ impl MainWindow {
                     .child(progress_bar(
                         frac,
                         if frac >= 1.0 { t.up } else { t.down },
-                        t,
+                        t.elevated,
                         px(3.),
                     ))
                     .child(

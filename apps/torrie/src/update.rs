@@ -538,7 +538,7 @@ impl Render for UpdateWindow {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(progress_bar(p as f32 / 100., t.down, &t, px(5.)))
+                                .child(progress_bar(p as f32 / 100., t.down, t.elevated, px(5.)))
                                 .child(div().text_size(px(11.)).text_color(t.faint).child(
                                     if p < 100 {
                                         format!("Downloading… {p}%")

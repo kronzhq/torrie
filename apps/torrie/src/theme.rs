@@ -544,6 +544,16 @@ impl Theme {
         c.opacity(if self.dark { 0.16 } else { 0.11 })
     }
 
+    /// The empty part of a bar drawn on `bg`: `elevated`, or `border_strong` on an `elevated` fill (a selected
+    /// row), where `elevated` would vanish.
+    pub fn track_on(&self, bg: Hsla) -> Hsla {
+        if bg == self.elevated {
+            self.border_strong
+        } else {
+            self.elevated
+        }
+    }
+
     /// A 1px drop shadow that makes buttons and cards sit slightly raised; stronger on dark themes.
     pub fn lift(&self) -> Vec<BoxShadow> {
         let color = gpui::black().opacity(if self.dark { 0.45 } else { 0.08 });
@@ -779,10 +789,9 @@ pub fn checkbox(id: impl Into<ElementId>, on: bool, t: &Theme) -> Stateful<Div> 
 const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
 /// A dithered bar in the style of the sidebar speed graph: 2px columns with 1px gaps, and the leading edge
-/// fading out through a 4x4 Bayer pattern of 1px dots.
-pub fn progress_bar(fraction: f32, color: Hsla, t: &Theme, height: Pixels) -> Div {
+/// fading out through a 4x4 Bayer pattern of 1px dots. `track` paints the unfilled part (see [`Theme::track_on`]).
+pub fn progress_bar(fraction: f32, color: Hsla, track: Hsla, height: Pixels) -> Div {
     const TAIL: usize = 6;
-    let track = t.elevated;
     let fraction = fraction.clamp(0.0, 1.0);
     div().h(height).w_full().child(
         gpui::canvas(
@@ -988,13 +997,13 @@ pub fn piece_matrix(haves: Vec<bool>, fraction: f32, color: Hsla, t: &Theme) -> 
     )
 }
 
-/// A bar with a sliding segment, for work of unknown length (fetching metadata).
-pub fn busy_bar(key: &str, color: Hsla, t: &Theme, height: Pixels) -> AnyElement {
+/// A bar with a sliding segment, for work of unknown length (fetching metadata). `track` as in [`progress_bar`].
+pub fn busy_bar(key: &str, color: Hsla, track: Hsla, t: &Theme, height: Pixels) -> AnyElement {
     let track = div()
         .h(height)
         .w_full()
         .rounded_full()
-        .bg(t.elevated)
+        .bg(track)
         .overflow_hidden()
         .relative();
     let seg = move |x: f32| {
@@ -1223,6 +1232,19 @@ mod tests {
                     "{name} {a} on_accent"
                 );
             }
+        }
+    }
+
+    /// A bar's empty track stays visible on a selected row, whose fill is the usual track color.
+    #[test]
+    fn bar_tracks_show_on_selected_rows() {
+        for (name, dark, c) in BUILTIN {
+            let t = palette(dark, c);
+            assert!(t.track_on(t.surface) == t.elevated, "{name}");
+            assert!(
+                contrast(t.track_on(t.elevated), t.elevated) >= 1.15,
+                "{name}"
+            );
         }
     }
 

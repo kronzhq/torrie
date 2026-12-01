@@ -177,7 +177,12 @@ impl Render for Popover {
                                         .child(div().min_w_0().truncate().child(detail(r))),
                                 ),
                         )
-                        .child(progress_bar(r.fraction(), t.state(r.state), &t, px(3.))),
+                        .child(progress_bar(
+                            r.fraction(),
+                            t.state(r.state),
+                            t.elevated,
+                            px(3.),
+                        )),
                 )
                 // A magnet still fetching its info can't be paused yet; keep its slot so the row doesn't reflow.
                 .map(|d| match r.state {
