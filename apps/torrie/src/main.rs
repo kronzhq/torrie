@@ -1,6 +1,7 @@
 mod add;
 #[cfg(test)]
 mod bench;
+mod create;
 mod engine;
 mod field;
 mod format;
@@ -123,6 +124,8 @@ fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Open Torrent…", OpenTorrent),
                 MenuItem::action("Add Magnet from Clipboard", AddFromClipboard),
+                MenuItem::separator(),
+                MenuItem::action("Create Torrent…", CreateTorrent),
             ],
         },
         Menu {
@@ -279,9 +282,12 @@ fn main() {
         cx.on_action(move |_: &ShowMainWindow, cx| open_main(&e, &u, cx));
         let e = engine.clone();
         cx.on_action(move |_: &CheckForUpdates, cx| update::check_now(&e, true, cx));
+        let e = engine.clone();
+        cx.on_action(move |_: &CreateTorrent, cx| create::start(e.clone(), cx));
         cx.bind_keys([
             KeyBinding::new("cmd-o", OpenTorrent, None),
             KeyBinding::new("cmd-u", AddFromClipboard, None),
+            KeyBinding::new("cmd-n", CreateTorrent, None),
             KeyBinding::new("cmd-i", ToggleInspector, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),

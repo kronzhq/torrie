@@ -1859,6 +1859,47 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// What Create Torrent does when it seeds: a torrent made from a folder, added with the folder's parent,
+    /// finds its data in place and is complete.
+    #[test]
+    fn created_torrent_seeds_in_place() {
+        let root = std::env::temp_dir().join(format!("torrie-create-{}", std::process::id()));
+        let src = root.join("data").join("My Show");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.bin"), vec![1u8; 300_000]).unwrap();
+        std::fs::write(src.join("sub/b.bin"), vec![2u8; 5_000]).unwrap();
+        let e = Engine::offline(root.join("session"));
+        let bytes = e.rt.block_on(async {
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let t = librqbit::create_torrent(&src, Default::default(), &spawner)
+                .await
+                .unwrap();
+            t.as_bytes().unwrap()
+        });
+        e.add(
+            AddTorrent::from_bytes(bytes),
+            "My Show".into(),
+            Some(root.join("data")),
+            false,
+            false,
+        );
+        let done = || {
+            e.session.with_torrents(|it| {
+                it.filter(|(_, h)| h.stats().finished && h.output_folder() == src)
+                    .count()
+                    > 0
+            })
+        };
+        for _ in 0..100 {
+            if done() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(done(), "{:?}", e.errors);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn moves_a_folder_or_a_file() {
         let p = PathBuf::from;

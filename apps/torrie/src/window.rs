@@ -31,6 +31,7 @@ actions!(
     [
         OpenTorrent,
         AddFromClipboard,
+        CreateTorrent,
         TogglePause,
         Remove,
         RemoveAndDeleteData,
