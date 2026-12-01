@@ -37,8 +37,6 @@ const EVERY: Duration = Duration::from_secs(24 * 3600);
 #[derive(Clone, Deserialize)]
 pub struct Release {
     pub version: String,
-    #[serde(default)]
-    pub notes: String,
     /// The notarized `Torrie.app`, zipped with `ditto`.
     pub url: String,
     /// Bytes, for the progress bar.
@@ -452,10 +450,6 @@ impl Render for UpdateWindow {
                 "Torrie restarts when it's done.".into(),
             ),
         };
-        let notes = match &self.status {
-            Status::Available(r) if !r.notes.is_empty() => Some(r.notes.clone()),
-            _ => None,
-        };
         let percent = match &self.status {
             Status::Installing(_, p) => Some(p.load(Ordering::Relaxed)),
             _ => None,
@@ -496,7 +490,7 @@ impl Render for UpdateWindow {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .when(notes.is_none(), |d| d.justify_center())
+                    .justify_center()
                     .text_center()
                     .child(
                         // The status sits on the logo as a badge, like the system's own update dialogs.
@@ -546,32 +540,6 @@ impl Render for UpdateWindow {
                                         "Checking and installing…".into()
                                     },
                                 )),
-                        )
-                    })
-                    .when_some(notes, |d, notes| {
-                        d.child(
-                            div()
-                                .id("notes")
-                                .w_full()
-                                .flex_1()
-                                .min_h_0()
-                                .mt_4()
-                                .overflow_y_scroll()
-                                .p_3()
-                                .rounded(t.r_lg())
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.border)
-                                .text_left()
-                                .text_color(t.muted)
-                                .child(
-                                    div()
-                                        .pb_1()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child("What's new"),
-                                )
-                                .children(notes.lines().map(|l| div().child(l.to_owned()))),
                         )
                     }),
             )
