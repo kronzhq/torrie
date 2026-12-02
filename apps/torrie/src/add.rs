@@ -10,7 +10,7 @@ use gpui::{
 use crate::{
     engine::{Engine, Review},
     format::fmt_bytes,
-    theme::{Theme, button, checkbox, icon},
+    theme::{self, Theme, button, checkbox, icon},
     window::drag_region,
 };
 
@@ -126,7 +126,7 @@ impl Render for AddWindow {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .when(!on, |el| el.opacity(0.5))
+                        .when(!on, |el| el.text_color(t.muted))
                         .child(div().truncate().child(name))
                         .when_some(dir, |el, dir| {
                             el.child(
@@ -273,7 +273,7 @@ impl Render for AddWindow {
                     )
                     .child(
                         button("add", "Add", &t, true)
-                            .when(r.wanted.is_empty(), |d| d.opacity(0.5))
+                            .when(r.wanted.is_empty(), |d| d.opacity(theme::DISABLED))
                             .on_click(cx.listener(|this, _, window, _| this.add(window))),
                     ),
             )

@@ -21,6 +21,8 @@ use crate::{
     format::State,
 };
 
+/// Opacity of a disabled control. Lower and full-strength text drops under 4:1 on light themes.
+pub const DISABLED: f32 = 0.7;
 pub const FONT: &str = "Figtree";
 
 /// Regular, Medium, SemiBold, Bold. Also served to the web remote.
@@ -1221,6 +1223,18 @@ mod tests {
                     // Hex rounding can land a hair under the target.
                     assert!(contrast(fg, bg) >= min - 0.05, "{name} {role}");
                 }
+            }
+            // A disabled control (text at [`DISABLED`] opacity) still reads.
+            for bg in [t.bg, t.surface, t.elevated] {
+                let (f, b): (Rgba, Rgba) = (t.text.into(), bg.into());
+                let m = |f: f32, b: f32| f * DISABLED + b * (1.0 - DISABLED);
+                let dim = Rgba {
+                    r: m(f.r, b.r),
+                    g: m(f.g, b.g),
+                    b: m(f.b, b.b),
+                    a: 1.0,
+                };
+                assert!(contrast(dim.into(), bg) >= 4.0, "{name} disabled");
             }
             assert!(contrast(t.on_accent(), t.accent) >= 4.5, "{name} on_accent");
             for a in ACCENTS {

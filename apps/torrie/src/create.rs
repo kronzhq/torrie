@@ -11,7 +11,7 @@ use librqbit::{AddTorrent, CreateTorrentOptions, create_torrent, spawn_utils::Bl
 use crate::{
     engine::Engine,
     field::TextField,
-    theme::{Theme, button, checkbox, icon},
+    theme::{self, Theme, button, checkbox, icon},
     window::drag_region,
 };
 
@@ -253,7 +253,7 @@ impl Render for CreateWindow {
                             &t,
                             true,
                         )
-                        .when(self.busy, |d| d.opacity(0.5))
+                        .when(self.busy, |d| d.opacity(theme::DISABLED))
                         .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )

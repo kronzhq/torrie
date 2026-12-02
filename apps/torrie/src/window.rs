@@ -1629,7 +1629,7 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .when(!wanted, |el| el.opacity(0.5))
+                    .when(!wanted, |el| el.text_color(t.muted))
                     // Play sits beside the name, not in its own column, so every row's bar runs full width.
                     .child(
                         div()

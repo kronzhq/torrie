@@ -402,10 +402,10 @@ impl Preferences {
             .bg(t.elevated)
             .border_1()
             .border_color(if focused { t.accent } else { t.border })
-            .when(!enabled, |d| d.opacity(0.45))
+            .when(!enabled, |d| d.opacity(DISABLED))
             .child(div().flex_1().min_w_0().h_full().child(input.clone()))
             .when(!suffix.is_empty(), |d| {
-                d.child(div().flex_none().text_color(t.faint).child(suffix))
+                d.child(div().flex_none().text_color(t.muted).child(suffix))
             })
             .into_any_element()
     }
@@ -1040,7 +1040,7 @@ impl Render for Preferences {
             let days = div()
                 .flex()
                 .gap_1()
-                .when(!sched, |d| d.opacity(0.45))
+                .when(!sched, |d| d.opacity(DISABLED))
                 .children(
                     ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
                         .into_iter()
@@ -1060,9 +1060,7 @@ impl Render for Preferences {
                                 .font_weight(FontWeight::MEDIUM)
                                 .when(on, |d| d.bg(t.accent).text_color(t.on_accent()))
                                 .when(!on, |d| {
-                                    d.bg(t.elevated)
-                                        .text_color(t.muted)
-                                        .hover(|d| d.text_color(t.text))
+                                    d.bg(t.elevated).text_color(t.text).hover(|d| d.bg(t.hover))
                                 })
                                 .child(day)
                                 .on_click(cx.listener(move |this, _, _, cx| {
