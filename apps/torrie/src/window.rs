@@ -1427,6 +1427,7 @@ impl MainWindow {
                 div()
                     .pt_3()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .when(can_verify(r), |d| {
                         d.child(button("verify", "Verify Local Data", t, false).on_click(
