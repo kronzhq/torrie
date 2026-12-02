@@ -66,6 +66,9 @@ pub struct Settings {
     /// Stop seeding once uploaded / size reaches this.
     pub ratio_limit_enabled: bool,
     pub ratio_limit: f64,
+    /// Stop seeding once a torrent has seeded this many minutes in all, across launches.
+    pub seed_time_limit_enabled: bool,
+    pub seed_time_limit: u32,
     pub appearance: Appearance,
     /// Themes used in light and dark mode: a built-in or `themes/<name>.json`.
     pub light_theme: String,
@@ -157,6 +160,8 @@ impl Default for Settings {
             speed_limit_up_kbps: 100,
             ratio_limit_enabled: false,
             ratio_limit: 2.0,
+            seed_time_limit_enabled: false,
+            seed_time_limit: 24 * 60,
             appearance: Appearance::System,
             light_theme: "Light".into(),
             dark_theme: "Dark".into(),
@@ -287,6 +292,7 @@ impl Settings {
         self.peer_limit_per_torrent = self.peer_limit_per_torrent.clamp(1, 1000);
         self.queue_size = self.queue_size.clamp(1, 100);
         self.ratio_limit = (self.ratio_limit.clamp(0.01, 100.0) * 100.0).round() / 100.0;
+        self.seed_time_limit = self.seed_time_limit.clamp(1, 365 * 24 * 60);
         self.alt_speed_begin = self.alt_speed_begin.min(24 * 60 - 1);
         self.alt_speed_end = self.alt_speed_end.min(24 * 60 - 1);
         self.alt_speed_days &= 0b111_1111;
@@ -552,6 +558,7 @@ impl Ops {
                     .delete(TorrentIdOrHash::Id(id), *delete_files)
                     .await?;
                 UPLOADED.lock().unwrap().remove(&h.info_hash().as_string());
+                SEEDED.lock().unwrap().remove(&h.info_hash().as_string());
                 unqueue(&h.info_hash().as_string());
                 Ok(true)
             }
@@ -1901,6 +1908,13 @@ fn uploaded_path() -> PathBuf {
     config_dir().join("uploaded.json")
 }
 
+/// Milliseconds spent seeding ever, by info hash; saved and loaded with [`UPLOADED`].
+static SEEDED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn seeded_path() -> PathBuf {
+    config_dir().join("seeded.json")
+}
+
 /// Lifetime upload of torrent `hash`, given librqbit's counter `now`.
 pub fn uploaded(hash: &str, now: u64) -> u64 {
     lifetime(
@@ -1927,6 +1941,10 @@ fn bank(map: &mut BTreeMap<String, (u64, u64)>, hash: String, now: u64) -> bool 
 }
 
 fn load_uploaded() {
+    *SEEDED.lock().unwrap() = std::fs::read(seeded_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let totals: BTreeMap<String, u64> = std::fs::read(uploaded_path())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1948,13 +1966,19 @@ pub fn save_uploaded() {
     if let Err(e) = res {
         eprintln!("Torrie: saving upload totals: {e}");
     }
+    let res = serde_json::to_vec(&*SEEDED.lock().unwrap())
+        .map_err(Into::into)
+        .and_then(|b| write_atomic(&seeded_path(), &b, false));
+    if let Err(e) = res {
+        eprintln!("Torrie: saving seeding times: {e}");
+    }
 }
 
 /// Session-wide housekeeping every 2 s, whether or not a window is open:
 /// - `torrent-done` plugins when a download finishes. Only torrents seen downloading count, so torrents
 ///   restored already complete (or re-checked on launch) don't fire again.
 /// - Lifetime upload totals (see [`UPLOADED`]), saved once a minute while they change.
-/// - The ratio limit (stop seeding at ratio, on lifetime upload); stopping exactly once also runs the
+/// - The ratio and seeding time limits (on lifetime upload and lifetime seeding time); stopping exactly once also runs the
 ///   `torrent-done-seeding` plugins. Resuming a stopped torrent by hand keeps it seeding, as does one already past
 ///   the limit at launch.
 /// - The download queue: the next paused torrents start while fewer than `queue_size` downloads use a slot.
@@ -1976,9 +2000,13 @@ async fn watch(
     let (mut unsaved, mut saved) = (false, Instant::now());
     let mut scheduled: Option<bool> = None;
     let mut caffeinate: Option<tokio::process::Child> = None;
+    let mut last_pass = Instant::now();
     let mut every = tokio::time::interval(Duration::from_secs(2));
     loop {
         every.tick().await;
+        let pass_ms = std::mem::replace(&mut last_pass, Instant::now())
+            .elapsed()
+            .as_millis() as u64;
         let s = settings.lock().unwrap().clone();
 
         let now = s.alt_speed_time_enabled.then(|| {
@@ -2102,7 +2130,16 @@ async fn watch(
             } else {
                 uploaded(&hash, st.uploaded_bytes) as f64 / st.total_bytes as f64
             };
-            if seen.insert(id) && s.ratio_limit_enabled && ratio >= s.ratio_limit {
+            let seeded_ms = SEEDED
+                .lock()
+                .unwrap()
+                .get(&hash)
+                .copied()
+                .unwrap_or_default();
+            let over = (s.ratio_limit_enabled && ratio >= s.ratio_limit)
+                || (s.seed_time_limit_enabled
+                    && seeded_ms >= u64::from(s.seed_time_limit) * 60_000);
+            if seen.insert(id) && over {
                 ratio_stopped.insert(id);
             }
             if !matches!(st.state, TorrentStatsState::Live) {
@@ -2119,8 +2156,9 @@ async fn watch(
                 }
                 plugins::run(plugins::DONE, id, &h, &s);
             }
-            if s.ratio_limit_enabled
-                && ratio >= s.ratio_limit
+            *SEEDED.lock().unwrap().entry(hash).or_default() += pass_ms;
+            unsaved = true;
+            if over
                 && !ratio_stopped.contains(&id)
                 && ops.submit(id, fsm::Cmd::Pause(fsm::Source::Ratio)) != fsm::Decision::Drop
             {

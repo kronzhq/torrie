@@ -31,10 +31,11 @@ enum Field {
     RpcPort,
     BlocklistUrl,
     QueueSize,
+    SeedTime,
 }
 
 impl Field {
-    const ALL: [Field; 12] = [
+    const ALL: [Field; 13] = [
         Field::Port,
         Field::Peers,
         Field::Down,
@@ -47,6 +48,7 @@ impl Field {
         Field::RpcPort,
         Field::BlocklistUrl,
         Field::QueueSize,
+        Field::SeedTime,
     ];
 
     fn get(self, s: &Settings) -> String {
@@ -63,6 +65,7 @@ impl Field {
             Field::RpcPort => s.rpc_port.to_string(),
             Field::BlocklistUrl => s.blocklist_url.clone(),
             Field::QueueSize => s.queue_size.to_string(),
+            Field::SeedTime => s.seed_time_limit.to_string(),
         }
     }
 
@@ -81,6 +84,7 @@ impl Field {
             Field::AltEnd => s.alt_speed_end = parse_time(text)?,
             Field::RpcPort => s.rpc_port = text.parse::<u16>().ok().filter(|&p| p > 0)?,
             Field::QueueSize => s.queue_size = text.parse::<usize>().ok()?,
+            Field::SeedTime => s.seed_time_limit = text.parse::<u32>().ok()?,
             Field::BlocklistUrl => {
                 s.blocklist_url = Some(text.trim()).filter(|t| !t.is_empty())?.into()
             }
@@ -1127,6 +1131,21 @@ impl Render for Preferences {
                         cx,
                         |s, v| s.ratio_limit_enabled = v,
                     )),
+                    row("Stop seeding after", "Minutes spent seeding, in all", &t)
+                        .child(self.field(
+                            Field::SeedTime,
+                            "min",
+                            s.seed_time_limit_enabled,
+                            &t,
+                            cx,
+                        ))
+                        .child(self.switch(
+                            "seed-time",
+                            s.seed_time_limit_enabled,
+                            &t,
+                            cx,
+                            |s, v| s.seed_time_limit_enabled = v,
+                        )),
                 ],
                 &t,
             )

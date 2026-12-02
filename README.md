@@ -37,7 +37,7 @@
 - **Remote control**: an API for your own apps and scripts ([guide](site/docs/remote-control.md))
 - **Updates itself**, and only installs notarized builds signed by the same developer
 - **16 themes**: Catppuccin, Dracula, Gruvbox, Nord, Rosé Pine, Solarized, Tokyo Night and more, with separate light and dark picks that follow macOS
-- DHT, UPnP, stop seeding at a ratio, fast resume
+- DHT, UPnP, stop seeding at a ratio or after a seeding time, fast resume
 
 ## Screenshots
 
