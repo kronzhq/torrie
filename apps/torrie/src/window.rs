@@ -62,6 +62,8 @@ pub struct RunCommand {
 /// How long a plugin may take to render a panel, and to run a command.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an alert stays up before the next one (or none) takes its place.
+const ALERT_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -177,6 +179,8 @@ pub struct MainWindow {
     panel: Tween,
     bars: HashMap<usize, Tween>,
     appear: HashMap<usize, Tween>,
+    /// The alert on show and since when, to dismiss it after [`ALERT_TIMEOUT`].
+    alert: Option<(String, Instant)>,
     loaded: bool,
 }
 
@@ -242,6 +246,7 @@ impl MainWindow {
             bars: HashMap::new(),
             appear: HashMap::new(),
             loaded: false,
+            alert: None,
         };
         this.snapshot(true, cx);
         this
@@ -384,6 +389,7 @@ impl MainWindow {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.snapshot(true, cx);
+        self.expire_alert();
         self.fetch_view(cx);
         let total = self
             .rows
@@ -613,6 +619,21 @@ impl MainWindow {
             1 => e.clone(),
             n => format!("{e} · {} more", n - 1),
         })
+    }
+
+    /// Drops the oldest error once it has been on show for [`ALERT_TIMEOUT`]; the next one then gets its own.
+    fn expire_alert(&mut self) {
+        let mut errors = self.engine.errors.lock().unwrap();
+        match (errors.first(), &self.alert) {
+            (None, _) => self.alert = None,
+            (Some(e), Some((shown, at))) if e == shown => {
+                if at.elapsed() >= ALERT_TIMEOUT {
+                    errors.remove(0);
+                    self.alert = errors.first().map(|e| (e.clone(), Instant::now()));
+                }
+            }
+            (Some(e), _) => self.alert = Some((e.clone(), Instant::now())),
+        }
     }
 
     fn visible(&self) -> Vec<&Row> {
