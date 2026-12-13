@@ -11,12 +11,13 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::{
-    AnyWindowHandle, App, ClickEvent, ClipboardItem, Context, Div, ExternalPaths, FocusHandle,
-    FontWeight, MouseButton, PathPromptOptions, PromptLevel, ScrollStrategy, SharedString,
-    Stateful, UniformListScrollHandle, Window, actions, div, prelude::*, px, relative,
-    uniform_list,
+    AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ExternalPaths,
+    FocusHandle, FontWeight, MouseButton, PathPromptOptions, PromptLevel, ScrollStrategy,
+    SharedString, Stateful, Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
+    actions, deferred, div, point, prelude::*, px, relative, size, uniform_list,
 };
 use librqbit::AddTorrent;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -65,8 +66,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an alert stays up before the next one (or none) takes its place.
 const ALERT_TIMEOUT: Duration = Duration::from_secs(6);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 enum Filter {
+    #[default]
     All,
     Active,
     Downloading,
@@ -126,7 +128,146 @@ impl Filter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Saved window frame in `view.json`, restored if it still overlaps a connected display.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct WindowRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    #[serde(default)]
+    maximized: bool,
+}
+
+impl WindowRect {
+    fn from_bounds(bounds: WindowBounds) -> Self {
+        let (b, maximized) = match bounds {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(b) => (b, false),
+        };
+        Self {
+            x: b.origin.x.into(),
+            y: b.origin.y.into(),
+            w: b.size.width.into(),
+            h: b.size.height.into(),
+            maximized,
+        }
+    }
+
+    fn to_bounds(self, min: (f32, f32), cx: &App) -> Option<WindowBounds> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.w.is_finite() || !self.h.is_finite()
+        {
+            return None;
+        }
+        let b = Bounds::new(
+            point(px(self.x), px(self.y)),
+            size(px(self.w.max(min.0)), px(self.h.max(min.1))),
+        );
+        if !cx.displays().iter().any(|d| d.bounds().intersects(&b)) {
+            return None;
+        }
+        Some(if self.maximized {
+            WindowBounds::Maximized(b)
+        } else {
+            WindowBounds::Windowed(b)
+        })
+    }
+}
+
+/// The main window's last saved size and position, if it still fits on a connected display.
+pub fn saved_bounds(min: (f32, f32), cx: &App) -> Option<WindowBounds> {
+    View::load().window?.to_bounds(min, cx)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum SavedTab {
+    #[default]
+    Overview,
+    Files,
+    Peers,
+    Trackers,
+    Panel {
+        plugin: String,
+        panel: String,
+    },
+}
+
+/// What the window shows, kept across closing it and relaunching: `view.json` in the config folder.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct View {
+    filter: Filter,
+    sort: Sort,
+    descending: bool,
+    inspector: bool,
+    tab: SavedTab,
+    /// Info hash of the selected torrent.
+    selected: Option<String>,
+    window: Option<WindowRect>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            filter: Filter::default(),
+            sort: Sort::default(),
+            descending: false,
+            inspector: true,
+            tab: SavedTab::default(),
+            selected: None,
+            window: None,
+        }
+    }
+}
+
+impl View {
+    fn path() -> std::path::PathBuf {
+        crate::engine::config_dir().join("view.json")
+    }
+
+    fn load_from(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) {
+        let res = serde_json::to_vec(self)
+            .map_err(Into::into)
+            .and_then(|b| crate::engine::write_atomic(path, &b, false));
+        if let Err(e) = res {
+            eprintln!("Torrie: saving the window's view: {e}");
+        }
+    }
+
+    fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
+        self.save_to(&Self::path());
+    }
+}
+
+fn resolve_tab(saved: &SavedTab, panels: &[(String, plugins::Panel)]) -> (Tab, usize) {
+    match saved {
+        SavedTab::Overview => (Tab::Overview, 0),
+        SavedTab::Files => (Tab::Files, 1),
+        SavedTab::Peers => (Tab::Peers, 2),
+        SavedTab::Trackers => (Tab::Trackers, 3),
+        SavedTab::Panel { plugin, panel } => panels
+            .iter()
+            .position(|(pl, p)| pl == plugin && p.id == *panel)
+            .map_or((Tab::Overview, 0), |i| (Tab::Panel(i), TABS.len() + i)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tab {
     Overview,
     Files,
@@ -158,6 +299,10 @@ pub struct MainWindow {
     /// For alerts raised outside an event handler.
     handle: AnyWindowHandle,
     filter: Filter,
+    sort: Sort,
+    descending: bool,
+    /// The Sort menu is open.
+    sort_menu: bool,
     tab: Tab,
     /// Inspector tabs added by running plugins: (plugin id, panel).
     panels: Vec<(String, plugins::Panel)>,
@@ -182,6 +327,17 @@ pub struct MainWindow {
     /// The alert on show and since when, to dismiss it after [`ALERT_TIMEOUT`].
     alert: Option<(String, Instant)>,
     loaded: bool,
+    bounds: Option<WindowRect>,
+    _bounds: Subscription,
+    save_bounds: Option<Task<()>>,
+}
+
+impl Drop for MainWindow {
+    fn drop(&mut self) {
+        if self.save_bounds.is_some() {
+            self.save_view();
+        }
+    }
 }
 
 impl MainWindow {
@@ -222,6 +378,27 @@ impl MainWindow {
             }
         })
         .detach();
+        let view = View::load();
+        let panels = plugins::panels();
+        let (tab, tab_ix) = resolve_tab(&view.tab, &panels);
+        let bounds = view
+            .window
+            .or_else(|| Some(WindowRect::from_bounds(window.window_bounds())));
+        let _bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            let rect = WindowRect::from_bounds(window.window_bounds());
+            if this.bounds != Some(rect) {
+                this.bounds = Some(rect);
+                this.save_bounds = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    _ = this.update(cx, |this, _| {
+                        this.save_bounds = None;
+                        this.save_view();
+                    });
+                }));
+            }
+        });
         let mut this = Self {
             engine,
             urls,
@@ -230,25 +407,45 @@ impl MainWindow {
             scroll: UniformListScrollHandle::new(),
             focus,
             handle: window.window_handle(),
-            filter: Filter::All,
-            tab: Tab::Overview,
-            panels: vec![],
+            filter: view.filter,
+            sort: view.sort,
+            descending: view.descending,
+            sort_menu: false,
+            tab,
+            panels,
             view: None,
             view_loading: false,
-            inspector: true,
+            inspector: view.inspector,
             details: None,
             peer_prev: HashMap::new(),
             peer_speed: HashMap::new(),
             history: VecDeque::from(vec![(0.0, 0.0); HISTORY]),
-            filter_pill: Tween::new(0.0),
-            tab_pill: Tween::new(0.0),
+            filter_pill: Tween::new(view.filter.ix() as f32),
+            tab_pill: Tween::new(tab_ix as f32),
             panel: Tween::new(0.0),
             bars: HashMap::new(),
             appear: HashMap::new(),
             loaded: false,
             alert: None,
+            bounds,
+            _bounds,
+            save_bounds: None,
         };
         this.snapshot(true, cx);
+        if let Some(hash) = view.selected
+            && let Some(id) = this
+                .rows
+                .iter()
+                .find(|r| r.hash == hash && this.filter.matches(r))
+                .map(|r| r.id)
+        {
+            this.selected = Some(id);
+            this.load_details(true);
+            this.reveal();
+            this.fetch_view(cx);
+        }
+        let shown = this.inspector && this.selected_row().is_some() && this.details.is_some();
+        this.panel = Tween::new(if shown { 1.0 } else { 0.0 });
         this
     }
 
@@ -270,11 +467,10 @@ impl MainWindow {
         for id in self.engine.take_duplicates() {
             self.point_at_duplicate(id, cx);
         }
-        if self
-            .selected
-            .is_some_and(|id| !self.rows.iter().any(|r| r.id == id))
-        {
+        if self.selected.is_some() && self.selected_row().is_none() {
             self.selected = None;
+            self.peer_prev.clear();
+            self.peer_speed.clear();
         }
         self.load_details(measure);
         self.track_motion(theme::motion(cx));
@@ -302,6 +498,7 @@ impl MainWindow {
             240,
             motion,
         );
+        self.save_view();
         let handle = self.handle;
         cx.defer(move |cx| {
             cx.activate(true);
@@ -413,6 +610,7 @@ impl MainWindow {
             self.peer_speed.clear();
             self.load_details(true);
             self.fetch_view(cx);
+            self.save_view();
         }
         cx.notify();
     }
@@ -637,14 +835,57 @@ impl MainWindow {
     }
 
     fn visible(&self) -> Vec<&Row> {
-        self.rows
-            .iter()
+        let mut rows: Vec<&Row> = (self.rows.iter())
             .filter(|r| self.filter.matches(r))
-            .collect()
+            .collect();
+        sort_rows(&mut rows, self.sort, self.descending);
+        rows
+    }
+
+    fn saved_tab(&self) -> SavedTab {
+        match self.tab {
+            Tab::Overview => SavedTab::Overview,
+            Tab::Files => SavedTab::Files,
+            Tab::Peers => SavedTab::Peers,
+            Tab::Trackers => SavedTab::Trackers,
+            Tab::Panel(i) => self
+                .panels
+                .get(i)
+                .map_or(SavedTab::Overview, |(plugin, p)| SavedTab::Panel {
+                    plugin: plugin.clone(),
+                    panel: p.id.clone(),
+                }),
+        }
+    }
+
+    /// Remembers the window's layout, filter, sort, selection and inspector state for next time.
+    fn save_view(&self) {
+        View {
+            filter: self.filter,
+            sort: self.sort,
+            descending: self.descending,
+            inspector: self.inspector,
+            tab: self.saved_tab(),
+            selected: self
+                .selected_row()
+                .map(|r| r.hash.clone())
+                .filter(|h| !h.is_empty()),
+            window: self.bounds,
+        }
+        .save();
+    }
+
+    fn set_sort(&mut self, sort: Sort, descending: bool, cx: &mut Context<Self>) {
+        (self.sort, self.descending, self.sort_menu) = (sort, descending, false);
+        self.save_view();
+        self.reveal();
+        cx.notify();
     }
 
     fn selected_row(&self) -> Option<&Row> {
-        self.rows.iter().find(|r| Some(r.id) == self.selected)
+        self.rows
+            .iter()
+            .find(|r| Some(r.id) == self.selected && self.filter.matches(r))
     }
 
     // --- actions ---
@@ -763,6 +1004,7 @@ impl MainWindow {
         if self.inspector {
             self.load_details(false);
         }
+        self.save_view();
         cx.notify();
     }
 
@@ -954,6 +1196,10 @@ impl MainWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.filter = f;
                 this.filter_pill.set(f.ix() as f32, 240, theme::motion(cx));
+                if this.selected.is_some() && this.selected_row().is_none() {
+                    this.select(None, cx);
+                }
+                this.save_view();
                 cx.notify();
             }))
     }
@@ -984,6 +1230,23 @@ impl MainWindow {
             )
             .child(drag_region(px(52.)).flex_1())
             .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        icon_button("sort", "sort", t)
+                            .when(self.sort_menu, |d| d.bg(t.elevated).shadow(t.lift()))
+                            .when(!self.sort_menu, |d| d.tooltip(tip("Sort By")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_menu = !this.sort_menu;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.sort_menu, |d| {
+                        d.child(deferred(self.sort_menu(t, cx)).with_priority(2))
+                    }),
+            )
+            .child(
                 icon_button("open", "plus", t)
                     .tooltip(tip("Open Torrent… ⌘O"))
                     .on_click(cx.listener(|this, _, w, cx| this.open_torrent(&OpenTorrent, w, cx))),
@@ -1009,6 +1272,55 @@ impl MainWindow {
                 icon_button("settings", "sliders", t)
                     .tooltip(tip("Settings ⌘,"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
+            )
+    }
+
+    /// The header's Sort menu: what to sort by, then which way.
+    fn sort_menu(&self, t: &Theme, cx: &Context<Self>) -> Stateful<Div> {
+        let item = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .h(px(26.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(t.r_sm())
+                .hover(|s| s.bg(t.hover))
+                .child(
+                    div()
+                        .w(px(13.))
+                        .flex_none()
+                        .when(on, |d| d.child(icon("check", px(13.), t.accent))),
+                )
+                .child(label)
+        };
+        let (sort, descending) = (self.sort, self.descending);
+        div()
+            .id("sort-menu")
+            .occlude()
+            .absolute()
+            .top(px(34.))
+            .right_0()
+            .w(px(168.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded(t.r_lg())
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow(t.lift())
+            .children(Sort::ALL.map(|s| {
+                item(s.label(), s.label(), s == sort)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_sort(s, descending, cx)))
+            }))
+            .child(div().h(px(1.)).mx_1().my_1().bg(t.border))
+            .children(
+                [("Ascending", false), ("Descending", true)].map(|(label, desc)| {
+                    item(label, label, desc == descending)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_sort(sort, desc, cx)))
+                }),
             )
     }
 
@@ -1361,6 +1673,7 @@ impl MainWindow {
                                         this.tab = tab;
                                         this.tab_pill.set(i as f32, 240, theme::motion(cx));
                                         this.fetch_view(cx);
+                                        this.save_view();
                                         cx.notify();
                                     }))
                             })),
@@ -1994,6 +2307,26 @@ impl Render for MainWindow {
                     }),
             )
             .children(inspector)
+            // Clicking anywhere outside the Sort menu closes it, without also clicking what's underneath.
+            .when(self.sort_menu, |d| {
+                d.child(
+                    deferred(
+                        div()
+                            .id("sort-backdrop")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sort_menu = false;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            })
     }
 }
 
@@ -2013,6 +2346,64 @@ mod tests {
         assert_eq!(
             super::url_name("https://x.org/a.torrent"),
             "https://x.org/a.torrent"
+        );
+    }
+
+    #[test]
+    fn view_round_trips_and_defaults_inspector_open() {
+        let dir = std::env::temp_dir().join(format!("torrie-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("view.json");
+        // An older view.json without the new fields keeps the inspector open by default.
+        std::fs::write(
+            &path,
+            r#"{"filter":"Seeding","sort":"Name","descending":true}"#,
+        )
+        .unwrap();
+        let old = super::View::load_from(&path);
+        assert_eq!(old.filter, super::Filter::Seeding);
+        assert_eq!(old.sort, super::Sort::Name);
+        assert!(old.descending);
+        assert!(old.inspector);
+        assert_eq!(old.tab, super::SavedTab::Overview);
+        assert_eq!(old.selected, None);
+        assert_eq!(old.window, None);
+
+        let full = super::View {
+            filter: super::Filter::Downloading,
+            sort: super::Sort::Progress,
+            descending: false,
+            inspector: false,
+            tab: super::SavedTab::Files,
+            selected: Some("deadbeef".into()),
+            window: Some(super::WindowRect {
+                x: 120.0,
+                y: 80.0,
+                w: 1280.0,
+                h: 760.0,
+                maximized: false,
+            }),
+        };
+        full.save_to(&path);
+        assert_eq!(super::View::load_from(&path), full);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_tab_falls_back_for_missing_plugin_panel() {
+        assert_eq!(
+            super::resolve_tab(&super::SavedTab::Peers, &[]),
+            (super::Tab::Peers, 2)
+        );
+        assert_eq!(
+            super::resolve_tab(
+                &super::SavedTab::Panel {
+                    plugin: "gone".into(),
+                    panel: "info".into(),
+                },
+                &[]
+            ),
+            (super::Tab::Overview, 0)
         );
     }
 }

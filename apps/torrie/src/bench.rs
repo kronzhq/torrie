@@ -97,6 +97,20 @@ fn bench() {
             .map(|r| (format::progress_line(r), format::state_label(r)))
             .collect::<Vec<_>>()
     });
+    // `MainWindow::visible` filters and sorts on every call, a few times a frame.
+    let mut sorted: Vec<&format::Row> = Vec::with_capacity(rows.len());
+    for by in format::Sort::ALL {
+        time(
+            &format!("sort_rows by {}, all rows", by.label()),
+            20,
+            || {
+                sorted.clear();
+                sorted.extend(rows.iter());
+                format::sort_rows(&mut sorted, by, true);
+                sorted.len()
+            },
+        );
+    }
 
     println!("-- web remote, each poll --");
     time("rpc torrent json, all torrents", 20, || {

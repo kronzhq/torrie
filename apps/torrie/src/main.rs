@@ -214,10 +214,13 @@ fn open_main(engine: &Arc<Engine>, urls: &Rc<mpsc::Receiver<String>>, cx: &mut A
         return;
     }
     let (engine, urls) = (engine.clone(), urls.clone());
-    _ = cx.open_window(
-        window_options("Torrie", 1120., 700., (820., 480.), cx),
-        |window, cx| cx.new(|cx| MainWindow::new(engine, urls, window, cx)),
-    );
+    let mut opts = window_options("Torrie", 1120., 700., (820., 480.), cx);
+    if let Some(bounds) = saved_bounds((820., 480.), cx) {
+        opts.window_bounds = Some(bounds);
+    }
+    _ = cx.open_window(opts, |window, cx| {
+        cx.new(|cx| MainWindow::new(engine, urls, window, cx))
+    });
 }
 
 use engine::Engine;

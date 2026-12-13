@@ -1,10 +1,11 @@
 //! Transfer snapshot and display strings (decimal units, like Finder).
 
-use std::{net::SocketAddr, sync::LazyLock};
+use std::{cmp::Ordering, net::SocketAddr, sync::LazyLock};
 
 use humansize::{DECIMAL, FormatSizeOptions, format_size};
 use librqbit::{ManagedTorrent, TorrentStatsState};
 use maxminddb::{Reader, geoip2};
+use serde::{Deserialize, Serialize};
 
 /// DB-IP Country Lite (CC BY 4.0), refreshed by re-downloading the file.
 static GEO: LazyLock<Option<Reader<&'static [u8]>>> = LazyLock::new(|| {
@@ -51,6 +52,7 @@ pub enum State {
 #[derive(Clone, Debug)]
 pub struct Row {
     pub id: usize,
+    pub hash: String,
     pub name: String,
     pub state: State,
     pub error: Option<String>,
@@ -67,6 +69,10 @@ pub struct Row {
     pub retry_in: Option<u64>,
     /// Idle now, but had traffic moments ago; still counts as active.
     pub recent: bool,
+    /// When it was added and when its download last finished, in Unix seconds; 0 when unknown (torrents from
+    /// before Torrie kept dates, or not finished yet).
+    pub added: u64,
+    pub completed: u64,
 }
 
 impl Row {
@@ -83,14 +89,17 @@ impl Row {
             TorrentStatsState::Live => State::Downloading,
         };
         const MIB: f64 = 1024.0 * 1024.0; // librqbit reports MiB/s
+        let (added, completed) = crate::engine::dates(&hash);
+        let uploaded = crate::engine::uploaded(&hash, st.uploaded_bytes);
         Self {
             id,
+            hash,
             name: h.name().unwrap_or_else(|| h.info_hash().as_string()),
             state,
             error: st.error.clone(),
             done: st.progress_bytes,
             total: st.total_bytes,
-            uploaded: crate::engine::uploaded(&hash, st.uploaded_bytes),
+            uploaded,
             down_bps: live.map_or(0.0, |l| l.download_speed.mbps * MIB),
             up_bps: live.map_or(0.0, |l| l.upload_speed.mbps * MIB),
             peers_live: live.map_or(0, |l| l.snapshot.peer_stats.live),
@@ -98,6 +107,8 @@ impl Row {
             tries: 0,
             retry_in: None,
             recent: false,
+            added,
+            completed,
         }
     }
 
@@ -105,6 +116,7 @@ impl Row {
     pub fn pending(id: usize, name: &str) -> Self {
         Self {
             id,
+            hash: String::new(),
             name: name.to_owned(),
             state: State::Metadata,
             error: None,
@@ -118,6 +130,9 @@ impl Row {
             tries: 0,
             retry_in: None,
             recent: false,
+            // Being added right now, so the newest.
+            added: crate::engine::unix_now(),
+            completed: 0,
         }
     }
 
@@ -251,6 +266,72 @@ pub fn state_label(r: &Row) -> String {
     }
 }
 
+/// What the transfer list is ordered by.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Sort {
+    /// The order they were added in, as before sorting existed.
+    #[default]
+    Added,
+    Completed,
+    Name,
+    Size,
+    Progress,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 5] = [
+        Sort::Name,
+        Sort::Size,
+        Sort::Progress,
+        Sort::Added,
+        Sort::Completed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::Size => "Size",
+            Sort::Progress => "Progress",
+            Sort::Added => "Date Added",
+            Sort::Completed => "Date Completed",
+        }
+    }
+}
+
+/// Orders `rows` by `by`, ties by id (add order), both reversed when `descending`. Unfinished transfers have no
+/// completion date, so sorting by it keeps them last either way. Torrents without a saved date sort as oldest.
+pub fn sort_rows(rows: &mut [&Row], by: Sort, descending: bool) {
+    let lower = |r: &Row| {
+        r.name
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let ordered = |o: Ordering| if descending { o.reverse() } else { o };
+    match by {
+        // Lowercased once per row rather than once per comparison.
+        Sort::Name => {
+            rows.sort_by_cached_key(|r| (lower(r), r.id));
+            if descending {
+                rows.reverse();
+            }
+        }
+        Sort::Size => rows.sort_by(|a, b| ordered(a.total.cmp(&b.total).then(a.id.cmp(&b.id)))),
+        Sort::Progress => rows
+            .sort_by(|a, b| ordered(a.fraction().total_cmp(&b.fraction()).then(a.id.cmp(&b.id)))),
+        Sort::Added => rows.sort_by(|a, b| ordered(a.added.cmp(&b.added).then(a.id.cmp(&b.id)))),
+        Sort::Completed => rows.sort_by(|a, b| {
+            b.finished().cmp(&a.finished()).then_with(|| {
+                if a.finished() {
+                    ordered(a.completed.cmp(&b.completed).then(a.id.cmp(&b.id)))
+                } else {
+                    a.id.cmp(&b.id)
+                }
+            })
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +339,7 @@ mod tests {
     fn row(state: State, done: u64, total: u64) -> Row {
         Row {
             id: 0,
+            hash: String::new(),
             name: "ubuntu.iso".into(),
             state,
             error: None,
@@ -271,6 +353,8 @@ mod tests {
             tries: 0,
             retry_in: None,
             recent: false,
+            added: 0,
+            completed: 0,
         }
     }
 
@@ -348,6 +432,38 @@ mod tests {
         let r = Row::pending(usize::MAX, "ubuntu.iso");
         assert_eq!(progress_line(&r), "Size unknown");
         assert!(r.active());
+    }
+
+    #[test]
+    fn sorting() {
+        let r = |id, name: &str, total, done, added, completed| Row {
+            id,
+            name: name.into(),
+            added,
+            completed,
+            ..row(State::Paused, done, total)
+        };
+        let rows = [
+            r(0, "beta", 30, 30, 0, 0),
+            r(1, "Alpha", 10, 5, 200, 0),
+            r(2, "gamma", 20, 20, 100, 300),
+            r(3, "alpha", 10, 0, 150, 0),
+        ];
+        let ids = |by, desc| {
+            let mut v: Vec<&Row> = rows.iter().collect();
+            sort_rows(&mut v, by, desc);
+            v.iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Sort::Name, false), [1, 3, 0, 2]);
+        assert_eq!(ids(Sort::Name, true), [2, 0, 3, 1]);
+        assert_eq!(ids(Sort::Size, false), [1, 3, 2, 0]);
+        assert_eq!(ids(Sort::Progress, true), [2, 0, 1, 3]);
+        // No saved date (0) sorts as oldest.
+        assert_eq!(ids(Sort::Added, false), [0, 2, 3, 1]);
+        assert_eq!(ids(Sort::Added, true), [1, 3, 2, 0]);
+        // Unfinished ones stay last, in add order.
+        assert_eq!(ids(Sort::Completed, false), [0, 2, 1, 3]);
+        assert_eq!(ids(Sort::Completed, true), [2, 0, 1, 3]);
     }
 
     #[test]
