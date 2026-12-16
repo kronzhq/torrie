@@ -289,6 +289,7 @@ const FILTER_STRIDE: f32 = 32.;
 
 const HISTORY: usize = 60;
 
+type PanelView = ((String, String, usize), Result<Vec<Block>, String>);
 pub struct MainWindow {
     engine: Arc<Engine>,
     urls: Rc<Receiver<String>>,
@@ -308,7 +309,7 @@ pub struct MainWindow {
     panels: Vec<(String, plugins::Panel)>,
     /// The view of the plugin panel last on show: which (plugin id, panel id, torrent id), and the view or why
     /// there's none. Re-rendered once a second while on show.
-    view: Option<((String, String, usize), Result<Vec<Block>, String>)>,
+    view: Option<PanelView>,
     view_loading: bool,
     inspector: bool,
     details: Option<Details>,
@@ -744,10 +745,9 @@ impl MainWindow {
             if answer.await != Ok(0) {
                 return;
             }
-            match engine.runtime().spawn(plugins::install(pkg)).await.map_err(anyhow::Error::from).and_then(|r| r) {
-                Ok(id) => {
+            match engine.runtime().spawn(plugins::install(pkg,engine.clone())).await.map_err(anyhow::Error::from).and_then(|r| r) {
+                Ok(_) => {
                     _ = cx.update(|cx| {
-                        engine.update_settings(|s| s.plugins_enabled.retain(|p| *p != id));
                         crate::plugins_changed(&engine, cx);
                         cx.dispatch_action(&ManagePlugins);
                     });
@@ -957,8 +957,9 @@ impl MainWindow {
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(dir) = paths.pop()
+                && let Err(e) = engine.relocate(id, dir, true)
             {
-                engine.relocate(id, dir, true);
+                engine.report(e.to_string());
             }
         })
         .detach();
@@ -1028,10 +1029,14 @@ impl MainWindow {
         let (down, up) = self.history.back().copied().unwrap_or_default();
         let s = self.engine.settings();
         let alt = s.alt_speed_enabled;
-        let pending = self.engine.pending.lock().unwrap().len();
+        let pending = self
+            .rows
+            .iter()
+            .filter(|r| r.state == State::Metadata)
+            .count();
         // Columns stack ↓ under ↑, so the scale is their sum. With alt limits on it also takes in the cap so its
         // line stays in view; either way a quarter of headroom keeps the peak off the top edge.
-        let cap = alt.then(|| s.alt_speed_down_kbps as f64 * 1000.0);
+        let cap = alt.then_some(s.alt_speed_down_kbps as f64 * 1000.0);
         let max = self
             .history
             .iter()
@@ -1862,9 +1867,6 @@ impl MainWindow {
                             button("all-files", "Select All", t, false).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.engine.set_all_files_wanted(id);
-                                    if let Some(d) = &mut this.details {
-                                        d.files.iter_mut().for_each(|f| f.wanted = true);
-                                    }
                                     cx.notify();
                                 },
                             )),
@@ -1896,7 +1898,7 @@ impl MainWindow {
     fn file_row(
         &self,
         id: usize,
-        pos: usize,
+        _pos: usize,
         f: &FileRow,
         streaming: bool,
         t: &Theme,
@@ -1929,9 +1931,6 @@ impl MainWindow {
                     .mt(px(1.))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.engine.set_file_wanted(id, index, !wanted);
-                        if let Some(f) = this.details.as_mut().and_then(|d| d.files.get_mut(pos)) {
-                            f.wanted = !wanted;
-                        }
                         cx.notify();
                     })),
             )

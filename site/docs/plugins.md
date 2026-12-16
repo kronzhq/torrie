@@ -54,7 +54,9 @@ Plugins start **off** when they're installed, and again when they're updated. Sw
 | `contributes.panels` | `id`, `title`. |
 | `contributes.settings` | `key`, `title`, `description`, `type` (`string`, the default, or `boolean` or `folder`), and `default`. |
 
-Paths are relative to the plugin folder.
+Paths are relative to the plugin folder. Command IDs must be unique within a plugin, as must panel IDs. Setting keys must produce distinct environment names after uppercasing and replacing punctuation with underscores. For example, `dry-run` and `dry_run` would conflict.
+
+Keep each JSON message from the plugin within 1 MiB including the newline. Torrie queues up to 128 outgoing messages per plugin. A full queue rejects new requests and can drop event notifications.
 
 ## Hooks
 

@@ -12,6 +12,7 @@ mod popover;
 mod prefs;
 mod rpc;
 mod rss;
+mod storage;
 mod stream;
 mod theme;
 mod update;
@@ -309,22 +310,25 @@ fn main() {
         cx.on_app_quit(move |_| {
             plugins::stop_all();
             e.stop();
-            engine::save_uploaded();
+
             async {}
         })
         .detach();
         // Closing the main window quits, unless the menu bar item keeps Torrie running (then the Dock icon goes).
         let e = engine.clone();
+        let u = urls.clone();
         cx.on_window_closed(move |cx| {
             if !cx
                 .windows()
                 .iter()
                 .any(|w| w.downcast::<MainWindow>().is_some())
             {
-                if e.settings().menu_bar {
+                if macos::has_tray(cx) {
                     macos::dock(false);
                 } else {
-                    cx.quit();
+                    if !e.stopping() {
+                        quit(&e, &u, cx);
+                    }
                 }
             }
         })
@@ -332,9 +336,10 @@ fn main() {
 
         // Every start, login included: a login launch can't be told apart.
         let s = engine.settings();
-        if !(s.menu_bar && s.menu_bar_mode) {
+        if !(macos::has_tray(cx) && s.menu_bar_mode) {
             open_main(&engine, &urls, cx);
         }
         update::watch(&engine, cx);
+        update::acknowledge_launch();
     });
 }

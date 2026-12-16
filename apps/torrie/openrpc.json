@@ -94,7 +94,7 @@
           "id": { "type": "integer" },
           "name": { "type": "string" },
           "hash": { "type": "string" },
-          "state": { "enum": ["checking", "downloading", "seeding", "paused", "error"] },
+          "state": { "enum": ["metadata", "queued", "checking", "downloading", "seeding", "paused", "error"] },
           "error": { "type": ["string", "null"] },
           "progress": { "type": "number", "minimum": 0, "maximum": 1 },
           "size": { "type": "integer", "description": "Bytes" },

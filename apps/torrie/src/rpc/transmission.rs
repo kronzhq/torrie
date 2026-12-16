@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     engine::{Engine, Pending, Settings},
     format::{Row, State as St},
-    plugins::torrent_dir,
+    plugins::data_dir,
     rpc::{self, select},
 };
 
@@ -91,6 +91,26 @@ async fn handle(State(rpc): State<Arc<Rpc>>, headers: HeaderMap, body: Bytes) ->
 
 fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
     let e = &rpc.engine;
+    anyhow::ensure!(
+        args.is_null() || args.is_object(),
+        "Expected named arguments"
+    );
+    if let Some(sel) = args.get("ids")
+        && sel != "recently-active"
+    {
+        super::validate_args("torrents.list", &json!({"ids":sel}))?;
+    }
+    let selected = || -> anyhow::Result<Vec<Item>> {
+        let items = ids(e, args);
+        anyhow::ensure!(
+            !items.iter().any(|i| matches!(i, Item::Magnet(..))),
+            "Still resolving metadata"
+        );
+        Ok(items)
+    };
+    for key in ["paused", "move", "delete-local-data"] {
+        anyhow::ensure!(args.get(key).is_none_or(Value::is_boolean), "Invalid {key}");
+    }
     Ok(match method {
         "session-get" => only(
             session(&e.settings(), &rpc.session_id, e.blocklist_size()),
@@ -109,12 +129,22 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
                     "download-dir must be an absolute path"
                 );
             }
-            e.update_settings(|s| session_set(s, obj));
+            e.try_update_settings(|s| session_set(s, obj))?;
             json!({})
         }
         "session-stats" => stats(e),
         "torrent-get" => torrent_get(e, args),
         "torrent-add" => {
+            anyhow::ensure!(
+                args.get("filename").is_some() != args.get("metainfo").is_some(),
+                "Expected one torrent source"
+            );
+            for key in ["filename", "metainfo", "download-dir"] {
+                anyhow::ensure!(
+                    args.get(key).is_none_or(Value::is_string),
+                    "Expected a string for {key}"
+                );
+            }
             let s = |k| args.get(k).and_then(Value::as_str);
             let paused = args.get("paused").and_then(Value::as_bool).unwrap_or(false);
             let (name, hash, dup) =
@@ -127,19 +157,19 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
             }
         }
         "torrent-start" | "torrent-start-now" => {
-            ids(e, args)
+            selected()?
                 .into_iter()
                 .for_each(|i| e.set_paused(i.id(), false));
             json!({})
         }
         "torrent-stop" => {
-            ids(e, args)
+            selected()?
                 .into_iter()
                 .for_each(|i| e.set_paused(i.id(), true));
             json!({})
         }
         "torrent-verify" => {
-            ids(e, args).into_iter().for_each(|i| e.verify(i.id()));
+            selected()?.into_iter().for_each(|i| e.verify(i.id()));
             json!({})
         }
         "torrent-set-location" => {
@@ -151,13 +181,13 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
                 .filter(|d| d.is_absolute())
                 .context("location must be an absolute path")?;
             let move_files = args.get("move").and_then(Value::as_bool).unwrap_or(false);
-            for i in ids(e, args) {
-                e.relocate(i.id(), dir.clone(), move_files);
+            for i in selected()? {
+                e.relocate(i.id(), dir.clone(), move_files)?;
             }
             json!({})
         }
         "torrent-reannounce" => {
-            ids(e, args).into_iter().for_each(|i| e.reannounce(i.id()));
+            selected()?.into_iter().for_each(|i| e.reannounce(i.id()));
             json!({})
         }
         "torrent-remove" => {
@@ -171,7 +201,7 @@ fn call(rpc: &Rpc, method: &str, args: &Value) -> anyhow::Result<Value> {
             json!({})
         }
         "queue-move-top" | "queue-move-up" | "queue-move-down" | "queue-move-bottom" => {
-            let hashes = (ids(e, args).into_iter())
+            let hashes = (selected()?.into_iter())
                 .filter_map(|i| match i {
                     Item::Torrent(_, h) => Some(h.info_hash().as_string()),
                     Item::Magnet(..) => None,
@@ -336,17 +366,28 @@ fn ids(e: &Engine, args: &Value) -> Vec<Item> {
         .into_iter()
         .map(|(id, h)| Item::Torrent(id, h))
         .collect();
+    let managed = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Torrent(_, h) => Some(h.info_hash().as_string()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
     items.extend(
         e.pending
             .lock()
             .unwrap()
             .iter()
-            .filter(|p| match sel {
-                // Fetching metadata counts as active (`Row::active`).
-                None => true,
-                Some(Value::String(s)) if s == "recently-active" => true,
-                Some(Value::Array(list)) => list.iter().any(|v| hit(v, p)),
-                Some(v) => hit(v, p),
+            .filter(|p| {
+                !p.reviewing
+                    && !managed.contains(&p.hash)
+                    && match sel {
+                        // Fetching metadata counts as active (`Row::active`).
+                        None => true,
+                        Some(Value::String(s)) if s == "recently-active" => true,
+                        Some(Value::Array(list)) => list.iter().any(|v| hit(v, p)),
+                        Some(v) => hit(v, p),
+                    }
             })
             .map(|p| Item::Magnet(p.id, p.name.clone(), p.hash.clone(), p.dir.clone())),
     );
@@ -381,7 +422,7 @@ fn torrent_get(e: &Engine, args: &Value) -> Value {
         let (r, h, hash, dir) = match &it {
             Item::Torrent(id, h) => {
                 let r = e.row(*id, h);
-                let dir = torrent_dir(h.output_folder(), &r.name);
+                let dir = data_dir(h, &r.name);
                 (r, Some(h.as_ref()), h.info_hash().as_string(), dir)
             }
             Item::Magnet(id, name, hash, dir) => {
@@ -465,7 +506,7 @@ fn field(name: &str, h: Option<&ManagedTorrent>, r: &Row, hash: &str, dir: &Path
             let progress = h.stats().file_progress;
             let only = h.only_files();
             // Relative to downloadDir: "name" for a single file, "Name/sub/file" for a folder.
-            let (out, dir) = (h.output_folder(), torrent_dir(h.output_folder(), &r.name));
+            let (out, dir) = (h.output_folder(), data_dir(h, &r.name));
             let files: Vec<(String, u64, u64, bool)> = h
                 .with_metadata(|m| {
                     m.file_infos

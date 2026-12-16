@@ -47,14 +47,26 @@ pub struct Release {
 }
 
 /// Dotted numbers compared in order: "0.10.0" is newer than "0.9.1".
-fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| {
-        v.split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    parts(a) > parts(b)
+fn version_parts(v: &str) -> Option<[u64; 3]> {
+    let mut parts = v.split('.');
+    let mut numbers = [0; 3];
+    for n in &mut numbers {
+        let part = parts.next()?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *n = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
 }
+fn newer(a: &str, b: &str) -> bool {
+    version_parts(a)
+        .zip(version_parts(b))
+        .is_some_and(|(a, b)| a > b)
+}
+
+static INSTALL: std::sync::Mutex<Option<(Release, Arc<AtomicU64>)>> = std::sync::Mutex::new(None);
+const CANCEL: u64 = u64::MAX;
 
 /// The bundle this binary runs from (`…/Torrie.app/Contents/MacOS/Torrie`).
 fn bundle() -> Option<PathBuf> {
@@ -120,6 +132,10 @@ pub async fn check() -> anyhow::Result<Option<Release>> {
     .await
     .context("Couldn't reach dl.kronz.xyz. Check your internet connection")?;
     let r: Release = serde_json::from_str(&json).context("The update feed is unreadable")?;
+    ensure!(
+        version_parts(&r.version).is_some(),
+        "Invalid release version"
+    );
     Ok(newer(&r.version, VERSION).then_some(r))
 }
 
@@ -127,8 +143,7 @@ pub async fn check() -> anyhow::Result<Option<Release>> {
 /// the bundle path and the folder holding the old copy, for [`relaunch`]. `percent` follows the download.
 async fn install(r: Release, percent: Arc<AtomicU64>) -> anyhow::Result<(PathBuf, PathBuf)> {
     let (app, team) = signed_bundle().await?;
-    let staging = app.with_file_name(".Torrie-update");
-    _ = std::fs::remove_dir_all(&staging);
+    let staging = crate::storage::sibling(&app);
     // Fails inside a read-only disk image or a translocated copy, as well as in a folder this user can't write.
     std::fs::create_dir(&staging).with_context(|| {
         format!(
@@ -143,6 +158,12 @@ async fn install(r: Release, percent: Arc<AtomicU64>) -> anyhow::Result<(PathBuf
                 "-fsSL",
                 "--proto",
                 "=https",
+                "--max-time",
+                "900",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
                 "--proto-redir",
                 "=https",
                 "-o",
@@ -157,7 +178,11 @@ async fn install(r: Release, percent: Arc<AtomicU64>) -> anyhow::Result<(PathBuf
                 s = curl.wait() => break s?,
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     let got = std::fs::metadata(&zip).map_or(0, |m| m.len());
-                    percent.store((got * 100 / r.size.max(1)).min(100), Ordering::Relaxed);
+                    let progress=(got.saturating_mul(100)/r.size.max(1)).min(100);
+                    let result = percent.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n != CANCEL).then_some(progress)
+                    });
+                    ensure!(result.is_ok(), "Update cancelled");
                 }
             }
         };
@@ -230,36 +255,54 @@ async fn install(r: Release, percent: Arc<AtomicU64>) -> anyhow::Result<(PathBuf
         )
         .await
         .context("The download isn't notarized by Apple")?;
-        let old = staging.join("Old.app");
-        std::fs::rename(&app, &old).context("Moving the old version aside")?;
-        if let Err(e) = std::fs::rename(&new, &app) {
-            _ = std::fs::rename(&old, &app);
-            return Err(e).context("Putting the new version in place");
-        }
+        ensure!(
+            percent.load(Ordering::Acquire) != CANCEL,
+            "Update cancelled"
+        );
+        crate::storage::swap(&new, &app).context("Swapping Torrie with the verified update")?;
         Ok(())
     }
     .await;
     match res {
         Ok(()) => Ok((app, staging)),
         Err(e) => {
-            // The app is only ever in `staging` between the two renames above, and put back if the second fails.
-            if app.exists() {
-                _ = std::fs::remove_dir_all(&staging);
-            }
+            _ = std::fs::remove_dir_all(&staging);
             Err(e)
         }
     }
 }
 
-/// Once this process has exited (and saved its session), removes the old copy and opens the new one.
-fn relaunch(app: &Path, staging: &Path) {
-    _ = std::process::Command::new("/bin/sh")
+/// Keep the previous bundle until the new process reaches its main event loop.
+fn relaunch(app: &Path, staging: &Path) -> std::io::Result<()> {
+    let receipt = crate::storage::sibling(&crate::engine::config_dir().join("launch"));
+    std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; rm -rf "$1"; open "$2""#)
+        .arg(
+            r#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done
+/usr/bin/open "$2" --args --update-receipt "$3" || exit 1
+for i in $(seq 1 120); do
+    if test -f "$3"; then rm -f "$3"; rm -rf "$1"; exit; fi
+    sleep 1
+done"#,
+        )
         .arg(std::process::id().to_string())
         .arg(staging)
         .arg(app)
-        .spawn();
+        .arg(receipt)
+        .spawn()?;
+    Ok(())
+}
+pub fn acknowledge_launch() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(OsStr::new("--update-receipt"))
+        && let Some(path) = args.next().map(PathBuf::from)
+        && path.parent() == Some(crate::engine::config_dir().as_path())
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(".torrie-"))
+    {
+        let _ = std::fs::File::create_new(path);
+    }
 }
 
 /// Checks in the background now and every [`EVERY`] while automatic checks are on. Only a newer release
@@ -279,6 +322,13 @@ pub fn watch(engine: &Arc<Engine>, cx: &mut App) {
 
 /// `manual` (menu, Settings) opens the window right away and also shows "up to date" and errors.
 pub fn check_now(engine: &Arc<Engine>, manual: bool, cx: &mut App) {
+    let active = INSTALL.lock().unwrap().clone();
+    if let Some((release, progress)) = active {
+        if manual {
+            show(engine, Status::Installing(release, progress), true, cx);
+        }
+        return;
+    }
     if manual {
         show(engine, Status::Checking, true, cx);
     }
@@ -363,6 +413,13 @@ impl UpdateWindow {
             return;
         };
         let (r, percent) = (r.clone(), Arc::new(AtomicU64::new(0)));
+        {
+            let mut active = INSTALL.lock().unwrap();
+            if active.is_some() {
+                return;
+            }
+            *active = Some((r.clone(), percent.clone()));
+        }
         self.status = Status::Installing(r.clone(), percent.clone());
         let (task, engine) = (
             self.engine.runtime().spawn(install(r, percent)),
@@ -381,18 +438,25 @@ impl UpdateWindow {
             };
             match res {
                 Ok((app, staging)) => {
-                    relaunch(&app, &staging);
+                    if let Err(e) = relaunch(&app, &staging) {
+                        engine.report(format!("Update installed. Reopen Torrie manually: {e}"));
+                        return;
+                    }
                     _ = cx.update(|cx| cx.quit());
                 }
                 Err(e) => {
+                    INSTALL.lock().unwrap().take();
                     let msg = format!("{e:#}");
-                    let shown = this.update(cx, |this, cx| {
-                        this.status = Status::Failed(msg.clone());
-                        cx.notify();
+                    _ = cx.update(|cx| {
+                        if let Some(w) = window(cx) {
+                            _ = w.update(cx, |this, _, cx| {
+                                this.status = Status::Failed(msg);
+                                cx.notify();
+                            });
+                        } else {
+                            engine.report(format!("Updating Torrie: {msg}"));
+                        }
                     });
-                    if shown.is_err() {
-                        engine.report(format!("Updating Torrie: {msg}"));
-                    }
                 }
             }
         })
@@ -451,7 +515,7 @@ impl Render for UpdateWindow {
             ),
         };
         let percent = match &self.status {
-            Status::Installing(_, p) => Some(p.load(Ordering::Relaxed)),
+            Status::Installing(_, p) => Some(p.load(Ordering::Relaxed).min(100)),
             _ => None,
         };
         let close = |_: &gpui::ClickEvent, window: &mut Window, _: &mut App| window.remove_window();
@@ -466,7 +530,13 @@ impl Render for UpdateWindow {
                 button("retry", "Try Again", &t, true)
                     .on_click(cx.listener(|this, _, _, cx| check_now(&this.engine, true, cx))),
             ],
-            Status::Installing(..) => vec![],
+            Status::Installing(_, p) => {
+                let cancel = p.clone();
+                vec![
+                    button("cancel", "Cancel", &t, false)
+                        .on_click(move |_, _, _| cancel.store(CANCEL, Ordering::Release)),
+                ]
+            }
             Status::Checking => vec![button("cancel", "Cancel", &t, false).on_click(close)],
             Status::Latest => vec![button("ok", "OK", &t, true).on_click(close)],
         };
@@ -626,6 +696,9 @@ mod tests {
     #[test]
     fn versions_compare_as_numbers() {
         use super::newer;
+        for v in ["1.5.0.0", "2.0.beta", "2.01.0", "2.0"] {
+            assert!(!newer(v, "1.5.0"));
+        }
         assert!(newer("0.10.0", "0.9.1") && newer("1.0.0", "0.99.99") && newer("0.1.1", "0.1.0"));
         assert!(!newer("0.1.0", "0.1.0") && !newer("0.0.9", "0.1.0"));
     }

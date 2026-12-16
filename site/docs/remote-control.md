@@ -40,6 +40,10 @@ curl -s localhost:9091/torrie/rpc -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"torrents.add","params":{"link":"magnet:?xt=urn:btih:...","dir":"/Volumes/Media/TV"}}'
 ```
 
+Use one source per add and send boolean flags as JSON booleans. Invalid selectors and unknown torrent parameters return an error. Use a transfer’s info hash for actions that may outlive a session.
+
+Pending adds appear with a temporary numeric ID while Torrie fetches metadata. Use that ID with `torrents.remove` to cancel. Pause and resume become available after the transfer joins the session. If a lookup fails, the pending item carries the error and can be retried from the Mac.
+
 ## Torrent object
 
 What `torrents.list` returns, and what plugin processes receive as `torrent`.
@@ -48,7 +52,7 @@ What `torrents.list` returns, and what plugin processes receive as `torrent`.
 |---|---|
 | `id`, `hash` | Integer id and info hash |
 | `name` | String |
-| `state` | `checking`, `downloading`, `seeding`, `paused` or `error` |
+| `state` | `metadata`, `queued`, `checking`, `downloading`, `seeding`, `paused` or `error` |
 | `error` | String or `null` |
 | `progress` | 0 to 1 |
 | `size`, `downloaded` | Bytes |
@@ -65,9 +69,9 @@ The Transmission [RPC protocol](https://github.com/transmission/transmission/blo
 
 | | |
 |---|---|
-| Supported | `session-get`, `session-set`, `session-stats`, `torrent-get`, `torrent-add` (with `download-dir` and `paused`), `torrent-start`, `torrent-start-now`, `torrent-stop`, `torrent-verify`, `torrent-reannounce`, `torrent-remove` |
-| Accepted, ignored | `torrent-set`, `queue-move-*` |
-| Magnets | Listed while fetching metadata (status downloading, `metadataPercentComplete` 0), so a grab shows up at once. |
+| Supported | `session-get`, `session-set`, `session-stats`, `torrent-get`, `torrent-add` (with `download-dir` and `paused`), `torrent-set-location`, `queue-move-*`, `torrent-start`, `torrent-start-now`, `torrent-stop`, `torrent-verify`, `torrent-reannounce`, `torrent-remove` |
+| Accepted, ignored | `torrent-set` |
+| Magnets | Listed while fetching metadata (status downloading, `metadataPercentComplete` 0), so a grab shows up at once. You can remove a pending add. Other transfer commands return an error if the selection includes pending metadata. |
 
 ### Adding Torrie as a download client
 

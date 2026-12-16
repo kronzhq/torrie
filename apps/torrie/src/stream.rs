@@ -84,14 +84,16 @@ async fn serve(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok()?.strip_prefix("bytes=")?.split_once('-'))
         .and_then(|(a, b)| {
-            Some((
-                a.parse::<u64>().ok()?,
-                if b.is_empty() {
-                    len
-                } else {
-                    b.parse::<u64>().ok()?.saturating_add(1)
-                },
-            ))
+            if a.is_empty() {
+                let bytes = b.parse::<u64>().ok()?;
+                return Some((len.saturating_sub(bytes), len));
+            }
+            let end = if b.is_empty() {
+                len
+            } else {
+                b.parse::<u64>().ok()?.saturating_add(1).min(len)
+            };
+            Some((a.parse::<u64>().ok()?, end))
         });
     let base = [
         (header::CONTENT_TYPE, mime.to_owned()),
@@ -240,6 +242,10 @@ mod tests {
             (st, cr.as_deref(), &body[..]),
             (206, Some("bytes 99990-99999/100000"), &data[99990..])
         );
+        for range in ["bytes=99990-100100", "bytes=-10"] {
+            let (st, _, body) = get(Some(range)).await;
+            assert_eq!((st, &body[..]), (206, &data[99990..]));
+        }
         assert_eq!(get(Some("bytes=100000-")).await.0, 416);
         std::fs::remove_dir_all(&dir).ok();
     }

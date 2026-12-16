@@ -215,20 +215,29 @@ pub fn seed() {
             continue;
         }
         let plugin = dir().join(id);
-        let main = plugin.join(file);
-        // Installs from before the marker already have theirs; leave any edits alone.
-        let write = || {
-            std::fs::create_dir_all(&plugin)?;
-            std::fs::write(plugin.join("plugin.json"), json)?;
+        let write = || -> anyhow::Result<()> {
+            std::fs::create_dir_all(dir())?;
+            if plugin.exists() {
+                load(id.into(), &plugin)?;
+                return Ok(());
+            }
+            let stage = crate::storage::sibling(&plugin);
+            std::fs::create_dir(&stage)?;
+            let main = stage.join(file);
+            std::fs::write(stage.join("plugin.json"), json)?;
             std::fs::write(&main, script)?;
-            std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755))
+            std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755))?;
+            load(id.into(), &stage)?;
+            crate::storage::exclusive(&stage, &plugin)?;
+            Ok(())
         };
-        let res = (if plugin.exists() { Ok(()) } else { write() }).and_then(|_| {
+        let res = write().and_then(|_| {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&marker)?
-                .write_all(format!("{id}\n").as_bytes())
+                .write_all(format!("{id}\n").as_bytes())?;
+            Ok(())
         });
         if let Err(e) = res {
             eprintln!("Torrie: seeding plugins: {e}");
@@ -328,6 +337,27 @@ fn parse(json: &[u8]) -> anyhow::Result<Manifest> {
         );
     }
     let c = &m.contributes;
+    let mut keys = std::collections::HashSet::new();
+    for key in c.commands.iter().map(|x| x.id.as_str()) {
+        ensure!(
+            !key.trim().is_empty() && keys.insert(key),
+            "Empty or duplicate command ID"
+        );
+    }
+    keys.clear();
+    for key in c.panels.iter().map(|x| x.id.as_str()) {
+        ensure!(
+            !key.trim().is_empty() && keys.insert(key),
+            "Empty or duplicate panel ID"
+        );
+    }
+    let mut normalized = std::collections::HashSet::new();
+    for setting in &c.settings {
+        ensure!(
+            !setting.key.trim().is_empty() && normalized.insert(env_key(&setting.key)),
+            "Empty or conflicting setting key"
+        );
+    }
     ensure!(
         m.main.is_some() || (c.commands.is_empty() && c.panels.is_empty()),
         "plugin.json: commands and panels need \"main\", the plugin process"
@@ -398,22 +428,24 @@ pub fn text(v: &Value) -> String {
 }
 
 /// `TORRIE_SETTING_<KEY>` for each of the plugin's settings.
+fn env_key(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn setting_env(p: &Plugin, s: &Settings) -> Vec<(String, String)> {
     let settings = &p.manifest.contributes.settings;
     settings
         .iter()
         .map(|set| {
-            let key: String = set
-                .key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let key = env_key(&set.key);
             (format!("TORRIE_SETTING_{key}"), text(&value(&p.id, set, s)))
         })
         .collect()
@@ -439,7 +471,9 @@ fn command(exe: &Path, p: &Plugin, s: &Settings) -> tokio::process::Command {
 
 /// Runs every enabled plugin's hook for `event`, and sends the event to every plugin process. Call from the
 /// engine's runtime; never blocks.
-pub fn run(event: &'static str, id: usize, h: &ManagedTorrent, s: &Settings) {
+pub fn run(event: &'static str, id: usize, h: &ManagedTorrent, settings: &Arc<Mutex<Settings>>) {
+    let epochs = EPOCH.lock().unwrap();
+    let s = &settings.lock().unwrap().clone();
     notify_all(
         "event",
         json!({ "event": event, "torrent": crate::rpc::torrent_json(&Row::new(id, h), h) }),
@@ -468,7 +502,16 @@ pub fn run(event: &'static str, id: usize, h: &ManagedTorrent, s: &Settings) {
             .iter()
             .find(|(k, _)| *k == "TR_TORRENT_NAME")
             .map_or(String::new(), |(_, v)| v.clone());
-        tokio::spawn(exec(cmd, plugin, event, name, timeout));
+        let epoch = epochs.get(&plugin).copied().unwrap_or_default();
+        tokio::spawn(exec(
+            cmd,
+            plugin,
+            event,
+            name,
+            timeout,
+            settings.clone(),
+            epoch,
+        ));
     }
 }
 
@@ -482,9 +525,7 @@ fn env(event: &str, id: usize, h: &ManagedTorrent, s: &Settings) -> Vec<(&'stati
         ("TR_TORRENT_ID", id.to_string()),
         (
             "TR_TORRENT_DIR",
-            torrent_dir(h.output_folder(), &name)
-                .to_string_lossy()
-                .into_owned(),
+            data_dir(h, &name).to_string_lossy().into_owned(),
         ),
         ("TR_TORRENT_HASH", h.info_hash().as_string()),
         (
@@ -513,6 +554,8 @@ async fn exec(
     event: &str,
     name: String,
     timeout: u64,
+    settings: Arc<Mutex<Settings>>,
+    epoch: u64,
 ) {
     static SLOTS: Semaphore = Semaphore::const_new(MAX_RUNNING);
     let Ok(_slot) = SLOTS.acquire().await else {
@@ -522,11 +565,19 @@ async fn exec(
     let res = async {
         let mut log = open_log(&log_path)?;
         writeln!(log, "[{}] {event}: {name}", timestamp())?;
-        let mut child = cmd
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()
-            .context("starting")?;
+        let mut child = {
+            let epochs = EPOCH.lock().unwrap();
+            let active = settings.lock().unwrap();
+            if !active.plugins_enabled.contains(&plugin)
+                || epochs.get(&plugin).copied().unwrap_or_default() != epoch
+            {
+                return Ok(());
+            }
+            cmd.stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()
+                .context("starting")?
+        };
         match tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
             Ok(status) => {
                 let status = status?;
@@ -565,12 +616,14 @@ struct Process {
     /// Tells this run apart from a later one of the same plugin.
     generation: u64,
     /// Lines for its stdin.
-    to_plugin: mpsc::UnboundedSender<String>,
+    to_plugin: mpsc::Sender<String>,
     waiting: Waiting,
     /// Dropping it stops the process.
     _stop: oneshot::Sender<()>,
+    joined: oneshot::Receiver<()>,
 }
 
+static EPOCH: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static PROCESSES: Mutex<BTreeMap<String, Process>> = Mutex::new(BTreeMap::new());
 /// Why plugin processes stopped on their own, for Settings.
 static EXITED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -580,6 +633,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 /// Starts the plugin processes of enabled plugins that aren't running (including ones that stopped on their own),
 /// and stops those of plugins switched off or removed.
 pub fn sync(engine: &Arc<Engine>) {
+    let _install = EPOCH.lock().unwrap();
     let s = engine.settings();
     let wanted: Vec<Plugin> = list()
         .into_iter()
@@ -614,7 +668,10 @@ pub fn sync(engine: &Arc<Engine>) {
 
 /// Restarts a plugin process, so it picks up new settings or files.
 pub fn restart(engine: &Arc<Engine>, id: &str) {
-    let stopped = PROCESSES.lock().unwrap().remove(id);
+    let stopped = {
+        let _dispatch = EPOCH.lock().unwrap();
+        PROCESSES.lock().unwrap().remove(id)
+    };
     drop(stopped);
     sync(engine);
 }
@@ -685,8 +742,9 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
         bail!("no pipes")
     };
     let id = p.id.clone();
-    let (to_plugin, mut outbox) = mpsc::unbounded_channel::<String>();
+    let (to_plugin, mut outbox) = mpsc::channel::<String>(128);
     let (stop, stopped) = oneshot::channel();
+    let (finished, joined) = oneshot::channel();
     let waiting = Waiting::default();
     let generation = NEXT.fetch_add(1, Ordering::Relaxed);
     let process = Process {
@@ -695,6 +753,7 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
         to_plugin: to_plugin.clone(),
         waiting: waiting.clone(),
         _stop: stop,
+        joined,
     };
     // Listed before anything can notice it exit.
     PROCESSES.lock().unwrap().insert(id.clone(), process);
@@ -712,10 +771,28 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
         }
     });
     let lp = log_path.clone();
+    let reader_id = id.clone();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            receive(&line, &api, &to_plugin, &waiting, &lp);
+        use tokio::io::AsyncReadExt as _;
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            let Ok(n) = (&mut reader).take(1024 * 1024).read_line(&mut line).await else {
+                break;
+            };
+            if n == 0 || !line.ends_with('\n') {
+                break;
+            }
+            let _dispatch = EPOCH.lock().unwrap();
+            if !PROCESSES
+                .lock()
+                .unwrap()
+                .get(&reader_id)
+                .is_some_and(|p| p.generation == generation)
+            {
+                break;
+            }
+            receive(line.trim_end(), &api, &to_plugin, &waiting, &lp);
         }
         waiting.lock().unwrap().clear();
     });
@@ -742,6 +819,7 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
                 exit.as_deref().unwrap_or("stopped")
             );
         }
+        let _ = finished.send(());
         let Some(exit) = exit else { return };
         let mut procs = PROCESSES.lock().unwrap();
         if procs.get(&id).is_some_and(|p| p.generation == generation) {
@@ -757,13 +835,7 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
 
 /// One line from a plugin process: a call to Torrie's API, or the answer to one of Torrie's requests. Anything
 /// else (a stray print) goes to its log.
-fn receive(
-    line: &str,
-    api: &Api,
-    to_plugin: &mpsc::UnboundedSender<String>,
-    waiting: &Waiting,
-    log: &Path,
-) {
+fn receive(line: &str, api: &Api, to_plugin: &mpsc::Sender<String>, waiting: &Waiting, log: &Path) {
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
         if let Ok(mut f) = open_log(log) {
             _ = writeln!(f, "{line}");
@@ -774,7 +846,7 @@ fn receive(
         let out = api(method, msg.get("params").unwrap_or(&json!({})));
         // A call without an id is a notification: it runs, but gets no answer.
         if let Some(id) = msg.get("id") {
-            _ = to_plugin.send(crate::rpc::response(id.clone(), out).to_string());
+            _ = to_plugin.try_send(crate::rpc::response(id.clone(), out).to_string());
         }
     } else if let Some(tx) = msg
         .get("id")
@@ -789,6 +861,13 @@ fn receive(
                 .to_owned()),
             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
         });
+    }
+}
+
+struct Waiter(Waiting, u64);
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -807,16 +886,23 @@ pub async fn request(
             .get(&plugin)
             .with_context(|| format!("The plugin “{plugin}” isn't running"))?;
         p.waiting.lock().unwrap().insert(id, tx);
-        _ = p.to_plugin.send(
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
-        );
+        if p.to_plugin
+            .try_send(
+                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                    .to_string(),
+            )
+            .is_err()
+        {
+            p.waiting.lock().unwrap().remove(&id);
+            bail!("Plugin unavailable or busy");
+        }
         p.waiting.clone()
     };
+    let _cleanup = Waiter(waiting.clone(), id);
     match tokio::time::timeout(limit, rx).await {
         Ok(Ok(res)) => res.map_err(|e| anyhow!("{plugin}: {e}")),
         Ok(Err(_)) => bail!("The plugin “{plugin}” stopped before answering"),
         Err(_) => {
-            waiting.lock().unwrap().remove(&id);
             bail!(
                 "The plugin “{plugin}” didn't answer {method} within {}s",
                 limit.as_secs()
@@ -832,7 +918,7 @@ fn notify_all(method: &str, params: Value) {
         .lock()
         .unwrap()
         .values()
-        .for_each(|p| _ = p.to_plugin.send(line.clone()));
+        .for_each(|p| _ = p.to_plugin.try_send(line.clone()));
 }
 
 // --- packages ---
@@ -975,14 +1061,15 @@ async fn unzip(args: &[&str], file: &Path, entry: Option<&str>) -> anyhow::Resul
     Ok(out.stdout)
 }
 
-/// Unpacks a package into `plugins/<id>`, replacing the plugin there. Returns the id. The caller switches it off:
-/// an update is new code too.
-pub async fn install(pkg: Package) -> anyhow::Result<String> {
+/// Stage and validate before disabling and replacing an installed generation.
+pub async fn install(pkg: Package, engine: Arc<Engine>) -> anyhow::Result<String> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _install = INSTALL.lock().await;
     let id = pkg.manifest.id.clone();
-    let staging = dir().join(format!(".install-{id}"));
+    let staging = crate::storage::sibling(&dir().join(&id));
+    std::fs::create_dir_all(dir())?;
+    std::fs::create_dir(&staging)?;
     let res = async {
-        _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(&staging)?;
         // unzip drops `..` and absolute paths, so nothing lands outside `staging`.
         let out = tokio::process::Command::new("/usr/bin/unzip")
             .arg("-qo")
@@ -999,10 +1086,22 @@ pub async fn install(pkg: Package) -> anyhow::Result<String> {
         let root = staging.join(&pkg.root);
         load(id.clone(), &root)?;
         let target = dir().join(&id);
-        if target.exists() {
-            std::fs::remove_dir_all(&target)?;
+        let old = {
+            let mut epochs = EPOCH.lock().unwrap();
+            engine.try_update_settings(|s| s.plugins_enabled.retain(|p| p != &id))?;
+            *epochs.entry(id.clone()).or_default() += 1;
+            PROCESSES.lock().unwrap().remove(&id)
+        };
+        if let Some(process) = old {
+            let Process { _stop, joined, .. } = process;
+            drop(_stop);
+            tokio::time::timeout(STOP_GRACE + Duration::from_secs(5), joined)
+                .await
+                .context("Plugin did not exit")??;
         }
-        std::fs::rename(&root, &target)?;
+        let _publish = EPOCH.lock().unwrap();
+        ensure!(!running(&id), "Plugin restarted during installation");
+        engine.publish_plugin(&id, &root, &target)?;
         Ok(id)
     }
     .await;
@@ -1035,6 +1134,16 @@ fn timestamp() -> String {
 
 /// `TR_TORRENT_DIR` is the folder *holding* the torrent, so `$DIR/$NAME` is the data.
 /// librqbit's output folder is that for single files, but already includes `NAME` for multi-file torrents.
+pub fn data_dir(h: &ManagedTorrent, name: &str) -> PathBuf {
+    if h.with_metadata(|m| m.info.info().files.is_some())
+        .unwrap_or(false)
+    {
+        torrent_dir(h.output_folder(), name)
+    } else {
+        h.output_folder().to_owned()
+    }
+}
+
 pub fn torrent_dir(output: &Path, name: &str) -> PathBuf {
     let output: PathBuf = output.components().collect(); // drops a trailing slash
     match output.parent() {
@@ -1338,5 +1447,40 @@ done
         );
         std::fs::remove_dir_all(&root).unwrap();
         _ = std::fs::remove_file(log_path(&id));
+    }
+
+    #[test]
+    fn duplicate_contributions_are_invalid() {
+        for contributes in [
+            json!({"settings":[{"key":"a-b","title":"A"},{"key":"A_b","title":"B"}]}),
+            json!({"commands":[{"id":"x","title":"A"},{"id":"x","title":"B"}]}),
+            json!({"panels":[{"id":"x","title":"A"},{"id":"x","title":"B"}]}),
+        ] {
+            assert!(
+                parse(
+                    &serde_json::to_vec(
+                        &json!({"name":"test","main":"a","contributes":contributes})
+                    )
+                    .unwrap()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_releases_waiter() {
+        let waiting = Waiting::default();
+        let (tx, rx) = oneshot::channel();
+        waiting.lock().unwrap().insert(1, tx);
+        let guard = Waiter(waiting.clone(), 1);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = rx.await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        assert!(waiting.lock().unwrap().is_empty());
     }
 }

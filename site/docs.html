@@ -167,6 +167,8 @@
 <pre><code class="language-sh">curl -s localhost:9091/torrie/rpc -H 'Content-Type: application/json' \
   -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;torrents.add&quot;,&quot;params&quot;:{&quot;link&quot;:&quot;magnet:?xt=urn:btih:...&quot;,&quot;dir&quot;:&quot;/Volumes/Media/TV&quot;}}'
 </code></pre>
+<p>Use one source per add and send boolean flags as JSON booleans. Invalid selectors and unknown torrent parameters return an error. Use a transfer’s info hash for actions that may outlive a session.</p>
+<p>Pending adds appear with a temporary numeric ID while Torrie fetches metadata. Use that ID with <code>torrents.remove</code> to cancel. Pause and resume become available after the transfer joins the session. If a lookup fails, the pending item carries the error and can be retried from the Mac.</p>
 <h2 id="torrent-object">Torrent object</h2>
 <p>What <code>torrents.list</code> returns, and what plugin processes receive as <code>torrent</code>.</p>
 <table>
@@ -187,7 +189,7 @@
 </tr>
 <tr>
 <td><code>state</code></td>
-<td><code>checking</code>, <code>downloading</code>, <code>seeding</code>, <code>paused</code> or <code>error</code></td>
+<td><code>metadata</code>, <code>queued</code>, <code>checking</code>, <code>downloading</code>, <code>seeding</code>, <code>paused</code> or <code>error</code></td>
 </tr>
 <tr>
 <td><code>error</code></td>
@@ -239,15 +241,15 @@
 <tbody>
 <tr>
 <td>Supported</td>
-<td><code>session-get</code>, <code>session-set</code>, <code>session-stats</code>, <code>torrent-get</code>, <code>torrent-add</code> (with <code>download-dir</code> and <code>paused</code>), <code>torrent-start</code>, <code>torrent-start-now</code>, <code>torrent-stop</code>, <code>torrent-verify</code>, <code>torrent-reannounce</code>, <code>torrent-remove</code></td>
+<td><code>session-get</code>, <code>session-set</code>, <code>session-stats</code>, <code>torrent-get</code>, <code>torrent-add</code> (with <code>download-dir</code> and <code>paused</code>), <code>torrent-set-location</code>, <code>queue-move-*</code>, <code>torrent-start</code>, <code>torrent-start-now</code>, <code>torrent-stop</code>, <code>torrent-verify</code>, <code>torrent-reannounce</code>, <code>torrent-remove</code></td>
 </tr>
 <tr>
 <td>Accepted, ignored</td>
-<td><code>torrent-set</code>, <code>queue-move-*</code></td>
+<td><code>torrent-set</code></td>
 </tr>
 <tr>
 <td>Magnets</td>
-<td>Listed while fetching metadata (status downloading, <code>metadataPercentComplete</code> 0), so a grab shows up at once.</td>
+<td>Listed while fetching metadata (status downloading, <code>metadataPercentComplete</code> 0), so a grab shows up at once. You can remove a pending add. Other transfer commands return an error if the selection includes pending metadata.</td>
 </tr>
 </tbody>
 </table>
@@ -389,7 +391,8 @@
 </tr>
 </tbody>
 </table>
-<p>Paths are relative to the plugin folder.</p>
+<p>Paths are relative to the plugin folder. Command IDs must be unique within a plugin, as must panel IDs. Setting keys must produce distinct environment names after uppercasing and replacing punctuation with underscores. For example, <code>dry-run</code> and <code>dry_run</code> would conflict.</p>
+<p>Keep each JSON message from the plugin within 1 MiB including the newline. Torrie queues up to 128 outgoing messages per plugin. A full queue rejects new requests and can drop event notifications.</p>
 <h2 id="hooks">Hooks</h2>
 <table>
 <thead>

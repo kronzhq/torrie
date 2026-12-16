@@ -30,6 +30,7 @@ pub struct TextField {
     reversed: bool,
     /// Text an input method is still composing.
     marked: Option<Range<usize>>,
+    original: Option<(String, Range<usize>)>,
     /// Which characters it takes and how many; typed or pasted text is cut to fit.
     allow: fn(char) -> bool,
     max: usize,
@@ -61,6 +62,7 @@ impl TextField {
             placeholder: placeholder.into(),
             reversed: false,
             marked: None,
+            original: None,
             allow: |_| true,
             max: usize::MAX,
             secret: false,
@@ -92,11 +94,14 @@ impl TextField {
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        self.original
+            .as_ref()
+            .map_or(&self.text, |(s, _)| s.as_str())
     }
 
     /// Replaces the text (caret at the end) without emitting [`Edited`].
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.original = None;
         self.text = text.into();
         self.sel = self.text.len()..self.text.len();
         (self.marked, self.reversed) = (None, false);
@@ -193,7 +198,11 @@ impl TextField {
         if new.is_empty() && range.is_empty() {
             return;
         }
-        self.undo.push((self.text.clone(), self.sel.clone()));
+        self.undo.push(
+            self.original
+                .take()
+                .unwrap_or_else(|| (self.text.clone(), self.sel.clone())),
+        );
         self.redo.clear();
         self.text.replace_range(range.clone(), &new);
         self.move_to(range.start + new.len(), cx);
@@ -210,6 +219,14 @@ impl TextField {
     }
 
     fn restore(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if let Some((text, sel)) = self.original.take() {
+            self.text = text;
+            self.sel = sel;
+            self.marked = None;
+            self.reversed = false;
+            cx.notify();
+            return;
+        }
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -416,8 +433,11 @@ impl EntityInputHandler for TextField {
         (self.marked.as_ref()).map(|r| self.to_utf16(r.start)..self.to_utf16(r.end))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(range) = self.marked.clone() {
+            let draft = self.text[range.clone()].to_owned();
+            self.replace(range, &draft, cx);
+        }
     }
 
     fn replace_text_in_range(
@@ -445,6 +465,13 @@ impl EntityInputHandler for TextField {
         let r = (r.as_ref().map(|r| self.range_from_utf16(r)))
             .or(self.marked.clone())
             .unwrap_or(self.sel.clone());
+        if new.is_empty() {
+            self.replace(r, "", cx);
+            return;
+        }
+        if self.original.is_none() {
+            self.original = Some((self.text.clone(), self.sel.clone()));
+        }
         self.text.replace_range(r.clone(), new);
         self.marked = (!new.is_empty()).then(|| r.start..r.start + new.len());
         self.sel = match new_sel {

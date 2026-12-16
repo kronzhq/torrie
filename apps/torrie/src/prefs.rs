@@ -170,8 +170,20 @@ impl Preferences {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let sync = |this: &mut Self, cx: &mut Context<Self>| {
-                    if crate::macos::sync_login_item(&this.engine) {
-                        this.settings = this.engine.settings();
+                    crate::macos::sync_login_item(&this.engine);
+                    let current = this.engine.settings();
+                    if this.settings != current {
+                        for (input, field) in this.fields.iter().zip(Field::ALL) {
+                            let previous = field.get(&this.settings);
+                            let value = field.get(&current);
+                            if value != previous
+                                && input.read(cx).text() == previous
+                                && this.focused != Some(input.entity_id())
+                            {
+                                input.update(cx, |f, cx| f.set_text(value, cx));
+                            }
+                        }
+                        this.settings = current;
                         cx.notify();
                     }
                 };
@@ -1281,6 +1293,7 @@ impl Render for Preferences {
         };
         let rss = || {
             let feeds = s.rss_feeds.iter().enumerate().map(|(i, f)| {
+                let url = f.url.clone();
                 let filter = if f.filter.is_empty() {
                     "Every new item".into()
                 } else {
@@ -1290,7 +1303,7 @@ impl Render for Preferences {
                     icon_button(("feed-remove", i), "x", &t)
                         .tooltip(tip("Remove"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update(cx, |s| _ = s.rss_feeds.remove(i))
+                            this.update(cx, |s| s.rss_feeds.retain(|feed| feed.url != url))
                         })),
                 )
             });

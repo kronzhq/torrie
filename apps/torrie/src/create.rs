@@ -110,9 +110,16 @@ impl CreateWindow {
                     trackers,
                     ..Default::default()
                 };
+                crate::storage::check_output(&src, &path)?;
+                let before = crate::storage::snapshot(&src)?;
                 let t = create_torrent(&src, opts, &BlockingSpawner::new(1)).await?;
+                anyhow::ensure!(
+                    before == crate::storage::snapshot(&src)?,
+                    "Source changed during hashing"
+                );
                 let bytes = t.as_bytes()?;
-                std::fs::write(&path, &bytes)?;
+                crate::storage::check_output(&src, &path)?;
+                crate::engine::write_atomic(&path, &bytes, false)?;
                 anyhow::Ok(bytes)
             });
             let res = made.await.map_err(anyhow::Error::from).and_then(|r| r);

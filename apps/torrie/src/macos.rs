@@ -96,6 +96,9 @@ pub fn apply(s: &Settings, cx: &mut App) {
     }
 }
 
+pub fn has_tray(cx: &App) -> bool {
+    cx.try_global::<MenuBar>().is_some_and(|m| m.0.is_some())
+}
 fn tray() -> Option<TrayIcon> {
     TrayIconBuilder::new()
         .with_icon_templated(icon()?)
@@ -166,11 +169,17 @@ pub fn start(engine: &Engine) {
         let class = AnyClass::get(c"SMAppService").expect("login_service found it");
         // SAFETY: class method taking an NSURL, returns an NSInteger.
         let status: isize = unsafe { msg_send![class, statusForLegacyPlistAtURL: &*url] };
-        _ = std::fs::remove_file(&agent);
         if status != REQUIRES_APPROVAL
+            && !login_enabled(&service)
             && let Err(e) = set_login(&service, true)
         {
-            eprintln!("Torrie: login item: {e}");
+            engine.report(format!("Migrating login item: {e}"));
+            return;
+        }
+        if (login_enabled(&service) || status == REQUIRES_APPROVAL)
+            && let Err(e) = std::fs::remove_file(&agent)
+        {
+            engine.report(format!("Removing old login item: {e}"));
         }
     }
     sync_login_item(engine);

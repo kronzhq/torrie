@@ -238,7 +238,7 @@ const speed = (dir, bps) =>
 function stateLabel(t) {
   switch (t.state) {
     case 'error': return `Error: ${t.error || 'unknown'}`;
-    case 'metadata': return 'Fetching metadata from peers';
+    case 'metadata': return t.error || 'Fetching metadata from peers';
     case 'checking': return 'Checking existing data';
     case 'paused': return 'Paused';
     case 'queued': return 'Waiting in the download queue';
@@ -276,7 +276,7 @@ function row(t) {
     <div class="actions">
       ${t.state === 'metadata' ? '' : resumable ? action('resume', 'play', t.state === 'error' ? 'Retry' : 'Resume') : action('pause', 'pause', 'Pause')}
       ${action('remove', 'x', 'Remove (keeps data)')}
-      ${action('delete', 'trash', 'Remove and delete data')}
+      ${t.state === 'metadata' ? '' : action('delete', 'trash', 'Remove and delete data')}
     </div>
   </div>`;
 }
@@ -316,11 +316,18 @@ function show(error) {
   $('banner').style.display = error ? 'block' : 'none';
 }
 
-let timer;
+let timer, revision = 0;
 async function refresh() {
+  const request = ++revision;
   clearTimeout(timer);
-  try { torrents = await rpc('torrents.list'); show(); render(); }
-  catch { show("Can't reach Torrie. Is it running with Remote control on?"); }
+  try {
+    const result = await rpc('torrents.list');
+    if (request !== revision) return;
+    torrents = result;
+    show();
+    render();
+  }
+  catch { if (request !== revision) return; show("Can't reach Torrie. Is it running with Remote control on?"); }
   if (!document.hidden) timer = setTimeout(refresh, 1000);
 }
 document.addEventListener('visibilitychange', () => document.hidden || refresh());
@@ -369,7 +376,9 @@ $('filters').onclick = e => {
 $('list').onclick = e => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
-  const ids = Number(b.dataset.id);
+  const t = torrents.find(t => t.id === Number(b.dataset.id));
+  if (b.dataset.id && !t) return;
+  const ids = t?.state === 'metadata' ? t.id : t?.hash;
   switch (b.dataset.act) {
     case 'open': return $('files').click();
     case 'magnet': return toggleMagnet();
@@ -377,7 +386,6 @@ $('list').onclick = e => {
     case 'resume': return act(() => rpc('torrents.resume', { ids }));
     case 'remove': return act(() => rpc('torrents.remove', { ids }));
     case 'delete': {
-      const t = torrents.find(t => t.id === ids);
       $('confirm-text').textContent = `“${t?.name ?? 'This transfer'}” and its downloaded files will be deleted.`;
       $('confirm').returnValue = '';
       $('confirm').onclose = () => $('confirm').returnValue && act(() => rpc('torrents.remove', { ids, delete_files: true }));

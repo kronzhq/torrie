@@ -40,6 +40,16 @@ pub struct AddWindow {
     focus: FocusHandle,
 }
 
+impl Drop for AddWindow {
+    fn drop(&mut self) {
+        if let Some(r) = self.review.take()
+            && !self.engine.stopping()
+        {
+            self.engine.remove(r.pending_id, false);
+        }
+    }
+}
+
 impl AddWindow {
     fn add(&mut self, window: &mut Window) {
         if self.review.as_ref().is_some_and(|r| !r.wanted.is_empty())

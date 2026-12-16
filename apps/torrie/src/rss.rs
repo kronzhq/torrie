@@ -44,10 +44,13 @@ fn seen_path() -> PathBuf {
 
 /// Polls the feeds for as long as Torrie runs.
 pub async fn watch(engine: Arc<Engine>) {
-    let mut seen: Seen = std::fs::read(seen_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut seen: Seen = match crate::engine::read_state(&seen_path()) {
+        Ok(v) => v,
+        Err(e) => {
+            engine.report(format!("RSS: {e:#}"));
+            return;
+        }
+    };
     let mut every = tokio::time::interval(EVERY);
     loop {
         every.tick().await;
@@ -62,24 +65,29 @@ pub async fn watch(engine: Arc<Engine>) {
                 }
             };
             for link in pick(&mut seen, feed, &items) {
-                engine.add(
+                if let Err(e) = engine.enqueue(
                     AddTorrent::from_url(link.link),
                     link.title,
                     None,
                     !s.start_added,
                     false,
-                );
+                    None,
+                ) {
+                    seen.get_mut(&feed.url).unwrap().retain(|id| id != &link.id);
+                    engine.report(format!("RSS: {e:#}"));
+                }
             }
             changed = true;
         }
         // Forget feeds that were removed.
+        let before = seen.len();
         seen.retain(|url, _| s.rss_feeds.iter().any(|f| f.url == *url));
-        if changed {
+        if changed || seen.len() != before {
             let res = serde_json::to_vec(&seen)
                 .map_err(Into::into)
-                .and_then(|b| std::fs::write(seen_path(), b));
+                .and_then(|b| crate::engine::write_atomic(&seen_path(), &b, true));
             if let Err(e) = res {
-                eprintln!("Torrie: saving RSS state: {e}");
+                engine.report(format!("Saving RSS state: {e}"));
             }
         }
     }
@@ -89,15 +97,23 @@ pub async fn watch(engine: Arc<Engine>) {
 fn pick(seen: &mut Seen, feed: &Feed, items: &[Item]) -> Vec<Item> {
     let first = !seen.contains_key(&feed.url);
     let ids = seen.entry(feed.url.clone()).or_default();
-    let known: HashSet<String> = ids.iter().cloned().collect();
+    let mut known: HashSet<String> = ids.iter().cloned().collect();
+    let current: HashSet<_> = items.iter().map(|i| i.id.as_str()).collect();
+    ids.retain(|id| !current.contains(id.as_str()));
     let words: Vec<String> = feed
         .filter
         .split_whitespace()
         .map(str::to_lowercase)
         .collect();
     let mut new = vec![];
-    for it in items.iter().filter(|it| !known.contains(&it.id)) {
-        ids.push(it.id.clone());
+    let mut present = HashSet::new();
+    for it in items {
+        if present.insert(&it.id) {
+            ids.push(it.id.clone());
+        }
+        if !known.insert(it.id.clone()) {
+            continue;
+        }
         let title = it.title.to_lowercase();
         if !first && words.iter().all(|w| title.contains(w)) {
             new.push(Item {
@@ -107,7 +123,7 @@ fn pick(seen: &mut Seen, feed: &Feed, items: &[Item]) -> Vec<Item> {
             });
         }
     }
-    let over = ids.len().saturating_sub(REMEMBER);
+    let over = ids.len().saturating_sub(REMEMBER.max(current.len()));
     ids.drain(..over);
     new
 }
@@ -217,5 +233,28 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].link, "https://x.org/1.torrent");
         assert!(pick(&mut seen, &feed, &next).is_empty(), "only once");
+    }
+
+    #[test]
+    fn duplicate_and_large_feeds_are_idempotent() {
+        let feed = Feed::default();
+        let mut seen = Seen::new();
+        pick(&mut seen, &feed, &[]);
+        let mut items: Vec<_> = (0..=REMEMBER)
+            .map(|n| Item {
+                id: n.to_string(),
+                title: String::new(),
+                link: String::new(),
+            })
+            .collect();
+        items.push(Item {
+            id: "0".into(),
+            title: String::new(),
+            link: String::new(),
+        });
+        assert_eq!(pick(&mut seen, &feed, &items).len(), REMEMBER + 1);
+        items.reverse();
+        assert!(pick(&mut seen, &feed, &items).is_empty());
+        assert_eq!(seen[""].len(), REMEMBER + 1);
     }
 }

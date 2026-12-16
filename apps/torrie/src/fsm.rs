@@ -23,6 +23,7 @@ pub enum Cmd {
     Kick,
     /// Re-check the data in place (`None`), or move it to a folder first (`Some((dir, move_files))`).
     Reload(Option<(PathBuf, bool)>),
+    Files(Option<(usize, bool)>),
     Remove {
         delete_files: bool,
     },
@@ -34,6 +35,7 @@ pub enum Op {
     Toggle,
     Kick,
     Reload,
+    Files,
     Remove,
 }
 
@@ -43,6 +45,7 @@ impl Cmd {
             Cmd::Pause(_) | Cmd::Resume(_) => Op::Toggle,
             Cmd::Kick => Op::Kick,
             Cmd::Reload(_) => Op::Reload,
+            Cmd::Files(_) => Op::Files,
             Cmd::Remove { .. } => Op::Remove,
         }
     }
@@ -106,7 +109,11 @@ impl Slot {
                 self.waiting.push_back(cmd);
                 Decision::Wait
             }
-            Cmd::Reload(_) => {
+            Cmd::Files(_) | Cmd::Reload(Some(_)) => {
+                self.waiting.push_back(cmd);
+                Decision::Wait
+            }
+            Cmd::Reload(None) => {
                 let reloading = self.phase == Phase::Busy(Op::Reload)
                     || self.waiting.iter().any(|c| matches!(c, Cmd::Reload(_)));
                 if reloading {
@@ -174,7 +181,8 @@ mod tests {
             delete_files: false,
         };
         // (phase, waiting, cmd, decision, phase after, waiting after)
-        let cases: Vec<(Phase, Vec<Cmd>, Cmd, Decision, Phase, Vec<Cmd>)> = vec![
+        type Case = (Phase, Vec<Cmd>, Cmd, Decision, Phase, Vec<Cmd>);
+        let cases: Vec<Case> = vec![
             // 1: gone drops everything.
             (
                 Phase::Gone,
@@ -362,5 +370,23 @@ mod tests {
             waiting: VecDeque::new(),
         };
         assert!(slot.kicking());
+    }
+
+    #[test]
+    fn moves_and_file_edits_stay_ordered() {
+        let mut slot = Slot::default();
+        let commands = [
+            Cmd::Files(Some((1, false))),
+            Cmd::Files(None),
+            Cmd::Reload(Some(("/new".into(), true))),
+        ];
+        assert_eq!(slot.submit(Cmd::Reload(None)), Decision::Run);
+        for cmd in &commands {
+            assert_eq!(slot.submit(cmd.clone()), Decision::Wait);
+        }
+        for cmd in commands {
+            assert_eq!(slot.finish(false), Some(cmd));
+        }
+        assert_eq!(slot.finish(false), None);
     }
 }

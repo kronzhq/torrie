@@ -37,7 +37,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     engine::{Engine, Settings},
     format::Row,
-    plugins::torrent_dir,
+    plugins::data_dir,
     theme::FONTS,
 };
 
@@ -259,29 +259,25 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 /// One API call, over HTTP or from a plugin process.
 pub fn call(e: &Engine, method: &str, p: &Value) -> Result<Value, (i64, String)> {
+    validate_args(method, p).map_err(|e| (-32602, e.to_string()))?;
     let out = match method {
         "rpc.discover" => serde_json::from_str(OPENRPC).map_err(Into::into),
         "settings.get" => Ok(json!(e.settings())),
         "settings.set" => settings_set(e, p),
-        "torrents.list" => Ok(json!(
-            select(e, p.get("ids"))
-                .iter()
-                .map(|(id, h)| torrent(e, *id, h))
-                .collect::<Vec<_>>()
-        )),
+        "torrents.list" => Ok(Value::Array(list(e, p.get("ids")))),
         "torrents.add" => {
             let s = |k| p.get(k).and_then(Value::as_str);
             add(e, s("link"), s("torrent"), s("dir"), p.get("paused").and_then(Value::as_bool).unwrap_or(false))
                 .map(|(name, hash, id)| json!({ "name": name, "hash": hash, "id": id, "duplicate": id.is_some() }))
         }
-        "torrents.pause" => each(e, p, |id| e.set_paused(id, true)),
-        "torrents.resume" => each(e, p, |id| e.set_paused(id, false)),
+        "torrents.pause" => each(e, p, false, |id| e.set_paused(id, true)),
+        "torrents.resume" => each(e, p, false, |id| e.set_paused(id, false)),
         "torrents.remove" => {
             let delete = p
                 .get("delete_files")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            each(e, p, |id| e.remove(id, delete))
+            each(e, p, true, |id| e.remove(id, delete))
         }
         _ => return Err((-32601, format!("method not found: {method}"))),
     };
@@ -305,11 +301,84 @@ pub fn response(id: Value, out: Result<Value, (i64, String)>) -> Value {
     }
 }
 
-/// Runs `f` on each torrent in `ids`, which is required so a forgotten one can't hit every torrent.
-fn each(e: &Engine, p: &Value, f: impl Fn(usize)) -> anyhow::Result<Value> {
-    let hits = select(e, Some(p.get("ids").context("\"ids\" is required")?));
-    hits.iter().for_each(|(id, _)| f(*id));
-    Ok(json!(hits.len()))
+fn validate_args(method: &str, p: &Value) -> anyhow::Result<()> {
+    let obj = p.as_object().context("Expected named parameters")?;
+    let valid_id = |v: &Value| {
+        v.as_u64().is_some()
+            || v.as_str()
+                .is_some_and(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    };
+    if method.starts_with("torrents.") {
+        for (k, v) in obj {
+            let ok = match (method, k.as_str()) {
+                ("torrents.add", "link" | "torrent" | "dir") => {
+                    v.as_str().is_some_and(|s| !s.is_empty())
+                }
+                ("torrents.add", "paused") | ("torrents.remove", "delete_files") => v.is_boolean(),
+                (
+                    "torrents.list" | "torrents.pause" | "torrents.resume" | "torrents.remove",
+                    "ids",
+                ) => valid_id(v) || v.as_array().is_some_and(|a| a.iter().all(valid_id)),
+                _ => false,
+            };
+            ensure!(ok, "Invalid parameter {k}");
+        }
+        if method == "torrents.add" {
+            ensure!(
+                obj.contains_key("link") != obj.contains_key("torrent"),
+                "Give exactly one of link or torrent"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn matches_pending(sel: Option<&Value>, p: &crate::engine::Pending) -> bool {
+    let hit = |v: &Value| {
+        v.as_u64() == Some(p.remote_id)
+            || v.as_str()
+                .is_some_and(|s| !p.hash.is_empty() && s.eq_ignore_ascii_case(&p.hash))
+    };
+    !p.reviewing && sel.is_none_or(|v| hit(v) || v.as_array().is_some_and(|a| a.iter().any(hit)))
+}
+
+fn list(e: &Engine, sel: Option<&Value>) -> Vec<Value> {
+    let pending = e.pending.lock().unwrap();
+    let mut rows: Vec<_> = select(e, sel)
+        .iter()
+        .map(|(id, h)| torrent(e, *id, h))
+        .collect();
+    for p in pending.iter().filter(|p| matches_pending(sel, p)) {
+        if !p.hash.is_empty() && rows.iter().any(|v| v["hash"] == p.hash) {
+            continue;
+        }
+        rows.push(json!({
+            "id":p.remote_id,"name":p.name,"hash":p.hash,
+            "state":"metadata","error":p.failure,
+            "progress":0,"size":0,"downloaded":0,"uploaded":0,
+            "ratio":0,"download_rate":0,"upload_rate":0,
+            "eta":null,"peers":0,"path":p.dir
+        }));
+    }
+    rows
+}
+
+fn each(e: &Engine, p: &Value, remove: bool, f: impl Fn(usize)) -> anyhow::Result<Value> {
+    let ids = p.get("ids").context("ids is required")?;
+    let pending = e
+        .pending
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| matches_pending(Some(ids), v))
+        .map(|p| p.id)
+        .collect::<Vec<_>>();
+    ensure!(remove || pending.is_empty(), "Still resolving metadata");
+    let hits = select(e, Some(ids));
+    let count = hits.len() + pending.len();
+    pending.into_iter().for_each(&f);
+    hits.into_iter().for_each(|(id, _)| f(id));
+    Ok(json!(count))
 }
 
 fn settings_set(e: &Engine, p: &Value) -> anyhow::Result<Value> {
@@ -317,10 +386,10 @@ fn settings_set(e: &Engine, p: &Value) -> anyhow::Result<Value> {
         .as_object()
         .context("params must be an object of settings")?;
     let mut res = Ok(());
-    e.update_settings(|s| match merge(s, changes) {
+    e.try_update_settings(|s| match merge(s, changes) {
         Ok(new) => *s = new,
         Err(err) => res = Err(err),
-    });
+    })?;
     res.map(|_| json!(e.settings()))
 }
 
@@ -340,6 +409,7 @@ fn merge(s: &Settings, changes: &Map<String, Value>) -> anyhow::Result<Settings>
         new.download_dir.is_absolute(),
         "download_dir must be an absolute path"
     );
+    new.validate()?;
     Ok(new)
 }
 
@@ -363,7 +433,7 @@ pub fn torrent_json(r: &Row, h: &ManagedTorrent) -> Value {
         "upload_rate": r.up_bps as u64,
         "eta": eta(r),
         "peers": r.peers_live,
-        "path": torrent_dir(h.output_folder(), &r.name).join(&r.name),
+        "path": data_dir(h, &r.name).join(&r.name),
     })
 }
 
@@ -449,11 +519,11 @@ pub fn add(
     {
         return Ok((h.name().unwrap_or(name), hash, Some(id)));
     }
-    e.add(add, name.clone(), dir, paused, false);
+    e.enqueue(add, name.clone(), dir, paused, false, None)?;
     Ok((name, hash, None))
 }
 
-fn parse_torrent(bytes: &[u8]) -> anyhow::Result<(String, String)> {
+pub(crate) fn parse_torrent(bytes: &[u8]) -> anyhow::Result<(String, String)> {
     let t = torrent_from_bytes(bytes).map_err(|e| anyhow::anyhow!("invalid torrent: {e}"))?;
     let hash = t.info_hash.as_string();
     let name = t
@@ -602,5 +672,61 @@ mod tests {
         documented.sort();
         handled.sort();
         assert_eq!(documented, handled);
+    }
+
+    #[test]
+    fn validates_selectors_and_add_parameters() {
+        for params in [
+            json!({"link":"x","paused":"false"}),
+            json!({"link":"x","torrent":"y"}),
+            json!({"link":false}),
+            json!({"torrent":"x","dir":0}),
+        ] {
+            assert!(validate_args("torrents.add", &params).is_err());
+        }
+        for ids in [json!(null), json!(-1), json!([2, {}]), json!("bad")] {
+            assert!(validate_args("torrents.remove", &json!({"ids":ids})).is_err());
+        }
+        assert!(
+            validate_args(
+                "torrents.remove",
+                &json!({"ids":[7,"a".repeat(40)],"delete_files":true})
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn schema_has_all_transfer_states() {
+        use crate::format::State::*;
+        let doc: Value = serde_json::from_str(OPENRPC).unwrap();
+        let states = doc["components"]["schemas"]["Torrent"]["properties"]["state"]["enum"]
+            .as_array()
+            .unwrap();
+        for st in [
+            Metadata,
+            Checking,
+            Downloading,
+            Seeding,
+            Paused,
+            Queued,
+            Error,
+        ] {
+            assert!(states.contains(&json!(format!("{st:?}").to_lowercase())));
+        }
+    }
+    #[test]
+    fn all_settings_writers_validate_feeds() {
+        for feeds in [
+            json!([{"url":"file:///bad"}]),
+            json!([{"url":"https://example.org"},{"url":"https://example.org/"}]),
+        ] {
+            assert!(
+                merge(
+                    &Settings::default(),
+                    json!({"rss_feeds":feeds}).as_object().unwrap()
+                )
+                .is_err()
+            );
+        }
     }
 }

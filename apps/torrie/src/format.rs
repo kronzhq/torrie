@@ -239,7 +239,10 @@ pub fn progress_line(r: &Row) -> String {
 pub fn state_label(r: &Row) -> String {
     let base = match r.state {
         State::Error => format!("Error: {}", r.error.as_deref().unwrap_or("unknown")),
-        State::Metadata => "Fetching metadata from peers".into(),
+        State::Metadata => r
+            .error
+            .clone()
+            .unwrap_or_else(|| "Fetching metadata from peers".into()),
         State::Checking => "Checking existing data".into(),
         State::Paused => "Paused".into(),
         State::Queued => "Waiting in the download queue".into(),
