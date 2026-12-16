@@ -141,6 +141,14 @@ const ICONS: &[(&str, &str)] = &[
         "gauge",
         r#"<path d="M207.06,72.67A111.24,111.24,0,0,0,128,40h-.4C66.07,40.21,16,91,16,153.13V176a16,16,0,0,0,16,16H224a16,16,0,0,0,16-16V152A111.25,111.25,0,0,0,207.06,72.67ZM224,176H119.71l54.76-75.3a8,8,0,0,0-12.94-9.42L99.92,176H32V153.13c0-3.08.15-6.12.43-9.13H56a8,8,0,0,0,0-16H35.27c10.32-38.86,44-68.24,84.73-71.66V80a8,8,0,0,0,16,0V56.33A96.14,96.14,0,0,1,221,128H200a8,8,0,0,0,0,16h23.67c.21,2.65.33,5.31.33,8Z"/>"#,
     ),
+    (
+        "caret-down",
+        r#"<path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/>"#,
+    ),
+    (
+        "search",
+        r#"<path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z"/>"#,
+    ),
 ];
 
 pub struct Assets;
@@ -380,6 +388,21 @@ pub const ACCENTS: [&str; 9] = [
     "#ec4899",
 ];
 
+/// Descriptive labels matching [`ACCENTS`].
+pub const ACCENT_NAMES: [&str; 9] = [
+    "Indigo", "Blue", "Sky", "Teal", "Green", "Amber", "Orange", "Red", "Pink",
+];
+
+/// Result of resolving a saved theme name for a given light/dark mode.
+pub struct ResolvedTheme<'a> {
+    pub name: &'a str,
+    pub theme: &'a Theme,
+    /// True when the requested theme was missing or belonged to the opposite mode.
+    pub fell_back: bool,
+    /// True when the requested theme exists, but targets the opposite light/dark mode.
+    pub wrong_mode: bool,
+}
+
 /// Built-in and user themes plus the current choice; rebuilt by [`apply`].
 pub struct Themes {
     pub list: Vec<(String, Theme)>,
@@ -393,6 +416,41 @@ pub struct Themes {
 }
 
 impl Global for Themes {}
+
+impl Themes {
+    /// Resolves `name` for `dark` mode, falling back to `"Dark"` / `"Light"` when unavailable or mismatched.
+    pub fn resolve<'a>(&'a self, name: &str, dark: bool) -> Option<ResolvedTheme<'a>> {
+        resolve_in(&self.list, name, dark)
+    }
+}
+
+fn resolve_in<'a>(
+    list: &'a [(String, Theme)],
+    name: &str,
+    dark: bool,
+) -> Option<ResolvedTheme<'a>> {
+    if let Some((n, t)) = list.iter().find(|(n, t)| n == name && t.dark == dark) {
+        return Some(ResolvedTheme {
+            name: n,
+            theme: t,
+            fell_back: false,
+            wrong_mode: false,
+        });
+    }
+    let wrong_mode = list.iter().any(|(n, _)| n == name);
+    let default = if dark { "Dark" } else { "Light" };
+    let (n, t) = list
+        .iter()
+        .find(|(n, t)| n == default && t.dark == dark)
+        .or_else(|| list.iter().find(|(_, t)| t.dark == dark))
+        .or_else(|| list.first())?;
+    Some(ResolvedTheme {
+        name: n,
+        theme: t,
+        fell_back: true,
+        wrong_mode,
+    })
+}
 
 pub fn themes_dir() -> PathBuf {
     crate::engine::config_dir().join("themes")
@@ -485,12 +543,6 @@ impl Theme {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let g = cx.global::<Themes>();
-        let find = |name: &str| {
-            g.list
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, t)| t.clone())
-        };
         let dark = match g.appearance {
             Appearance::System => os_dark,
             Appearance::Light => false,
@@ -498,9 +550,9 @@ impl Theme {
         };
         // A theme file that's gone, or one for the other mode, falls back to the default.
         let chosen = if dark { &g.dark_theme } else { &g.light_theme };
-        let mut t = find(chosen)
-            .filter(|t| t.dark == dark)
-            .or_else(|| find(if dark { "Dark" } else { "Light" }))
+        let mut t = g
+            .resolve(chosen, dark)
+            .map(|r| r.theme.clone())
             .unwrap_or_else(|| palette(BUILTIN[1].1, BUILTIN[1].2));
         if let Some(a) = g.accent {
             t.set_accent(a);
@@ -656,7 +708,7 @@ pub fn motion(cx: &App) -> bool {
 }
 
 /// macOS Settings › Accessibility › Display › Reduce motion.
-fn system_reduces_motion() -> bool {
+pub fn system_reduces_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
@@ -1171,8 +1223,9 @@ impl Render for Tip {
     }
 }
 
-pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tip(text.into())).into()
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
 #[cfg(test)]
@@ -1288,5 +1341,51 @@ mod tests {
         );
         assert!(file(r#"{"extends": "Nope"}"#).is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resolve_handles_builtin_missing_wrong_mode_and_recovery() {
+        let mut list: Vec<(String, Theme)> = BUILTIN
+            .iter()
+            .map(|(n, d, c)| (n.to_string(), palette(*d, *c)))
+            .collect();
+        assert_eq!(list.len(), 16);
+
+        // Every built-in resolves without fallback in its own mode.
+        for (name, dark, _) in BUILTIN {
+            let r = resolve_in(&list, name, dark).expect("builtin resolves");
+            assert_eq!(r.name, name);
+            assert!(!r.fell_back);
+            assert!(!r.wrong_mode);
+        }
+
+        // Missing theme falls back to the mode default.
+        let missing_light = resolve_in(&list, "Vanished", false).unwrap();
+        assert_eq!(missing_light.name, "Light");
+        assert!(missing_light.fell_back && !missing_light.wrong_mode);
+
+        let missing_dark = resolve_in(&list, "Vanished", true).unwrap();
+        assert_eq!(missing_dark.name, "Dark");
+        assert!(missing_dark.fell_back && !missing_dark.wrong_mode);
+
+        // Opposite-mode theme falls back and flags wrong_mode.
+        let wrong = resolve_in(&list, "Dracula", false).unwrap();
+        assert_eq!(wrong.name, "Light");
+        assert!(wrong.fell_back && wrong.wrong_mode);
+
+        // Reload recovery: restoring a custom theme clears the fallback.
+        let custom = palette(true, BUILTIN[1].2);
+        list.push(("Vanished".into(), custom));
+        let recovered = resolve_in(&list, "Vanished", true).unwrap();
+        assert_eq!(recovered.name, "Vanished");
+        assert!(!recovered.fell_back && !recovered.wrong_mode);
+    }
+
+    #[test]
+    fn accents_and_picker_icons_exist() {
+        assert_eq!(ACCENTS.len(), ACCENT_NAMES.len());
+        assert!(ACCENT_NAMES.iter().all(|n| !n.is_empty()));
+        assert!(Assets.load("icons/caret-down.svg").unwrap().is_some());
+        assert!(Assets.load("icons/search.svg").unwrap().is_some());
     }
 }

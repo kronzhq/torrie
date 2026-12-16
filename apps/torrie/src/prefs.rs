@@ -3,15 +3,15 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, EntityId, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, PathPromptOptions, Rgba, SharedString, Stateful, Subscription, Window, div,
-    prelude::*, px, relative,
+    AnyElement, ClipboardItem, Context, Corner, Div, Entity, EntityId, FocusHandle, FontWeight,
+    Hsla, KeyDownEvent, MouseButton, PathPromptOptions, Rgba, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, anchored, deferred, div, point, prelude::*, px, relative,
 };
 use serde_json::Value;
 
 use crate::{
     engine::{Appearance, Engine, Settings},
-    field::TextField,
+    field::{Edited, TextField},
     plugins::{self, Kind, Plugin, Setting},
     rss::Feed,
     theme::{self, *},
@@ -121,6 +121,114 @@ fn hhmm(minutes: u16) -> String {
 /// gpui's name for the platform UI font (SF Pro on macOS).
 const SYSTEM_FONT: &str = ".SystemUIFont";
 
+const PICKER_WIDTH: f32 = 216.;
+const PICKER_HEIGHT: f32 = 28.;
+
+const APPEARANCE_MODES: [(Appearance, &str); 3] = [
+    (Appearance::System, "System"),
+    (Appearance::Light, "Light"),
+    (Appearance::Dark, "Dark"),
+];
+
+fn appearance_ix(a: Appearance) -> usize {
+    match a {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    LightTheme,
+    DarkTheme,
+    Font,
+}
+
+impl Picker {
+    fn ix(self) -> usize {
+        match self {
+            Picker::LightTheme => 0,
+            Picker::DarkTheme => 1,
+            Picker::Font => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FontChoice {
+    ThemeDefault,
+    System,
+    Family(SharedString),
+}
+
+impl FontChoice {
+    fn to_setting(&self) -> Option<String> {
+        match self {
+            FontChoice::ThemeDefault => None,
+            FontChoice::System => Some(SYSTEM_FONT.into()),
+            FontChoice::Family(f) => Some(f.to_string()),
+        }
+    }
+
+    fn is_selected(&self, saved: Option<&str>) -> bool {
+        match self {
+            FontChoice::ThemeDefault => saved.is_none(),
+            FontChoice::System => saved == Some(SYSTEM_FONT),
+            FontChoice::Family(f) => saved == Some(f.as_ref()),
+        }
+    }
+}
+
+fn filter_fonts(query: &str, theme_font: &str, installed: &[SharedString]) -> Vec<FontChoice> {
+    let q = query.trim().to_lowercase();
+    let matches = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
+    let mut out = Vec::new();
+    if matches("theme default") || matches(font_label(theme_font)) {
+        out.push(FontChoice::ThemeDefault);
+    }
+    if matches(font_label(SYSTEM_FONT)) || matches("system") {
+        out.push(FontChoice::System);
+    }
+    for f in installed {
+        if matches(f.as_ref()) {
+            out.push(FontChoice::Family(f.clone()));
+        }
+    }
+    out
+}
+
+fn step_highlight(current: usize, len: usize, key: &str) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let last = len - 1;
+    let current = current.min(last);
+    match key {
+        "down" => (current + 1).min(last),
+        "up" => current.saturating_sub(1),
+        "home" => 0,
+        "end" => last,
+        _ => current,
+    }
+}
+
+fn step_accent(current: Option<&str>, delta: isize) -> Option<String> {
+    let pos: usize = match current {
+        None => 0,
+        Some(hex) => ACCENTS
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(hex))
+            .map_or(0, |i| i + 1),
+    };
+    let next = (pos as isize + delta).clamp(0, ACCENTS.len() as isize) as usize;
+    if next == 0 {
+        None
+    } else {
+        Some(ACCENTS[next - 1].into())
+    }
+}
+
 fn font_label(family: &str) -> &str {
     if family == SYSTEM_FONT {
         "System (SF Pro)"
@@ -161,7 +269,26 @@ pub struct Preferences {
     tab: usize,
     /// The selected tab's sliding fill, by index.
     tab_pill: Tween,
-    /// System font families while the font list is open.
+    /// The selected appearance mode's sliding fill, by index.
+    appearance_pill: Tween,
+    /// Focus handles for keyboard navigation in the Appearance pane.
+    appearance_focus: FocusHandle,
+    accent_focus: FocusHandle,
+    /// Currently open Appearance dropdown; at most one at a time.
+    open_picker: Option<Picker>,
+    /// Keyboard/hover highlighted option in the open picker.
+    picker_highlight: usize,
+    /// Scroll state of the open picker's list.
+    picker_scroll: ScrollHandle,
+    /// Deferred initial scroll once the newly opened picker list has measured its bounds.
+    picker_scroll_pending: Option<usize>,
+    /// Focus handle for theme picker dropdowns while open.
+    picker_focus: FocusHandle,
+    /// Focus handles for the Light theme, Dark theme and Font trigger buttons.
+    trigger_focus: [FocusHandle; 3],
+    /// Search input inside the Font dropdown.
+    font_search: Entity<TextField>,
+    /// Installed font families, loaded when the Font picker opens.
     fonts: Option<Vec<SharedString>>,
     /// Whether Torrie opens magnet links and .torrent files (None when unbundled); read on open and on change.
     default_app: Option<bool>,
@@ -203,6 +330,11 @@ impl Preferences {
                         this.settings = current;
                         cx.notify();
                     }
+                    let want_motion = this.settings.animations && !theme::system_reduces_motion();
+                    if want_motion != theme::motion(cx) {
+                        theme::apply(&this.settings, cx);
+                        cx.notify();
+                    }
                 };
                 if this.update(cx, sync).is_err() {
                     break;
@@ -229,7 +361,7 @@ impl Preferences {
                 })
             })
             .collect();
-        let _subs = (fields.iter().zip(Field::ALL))
+        let mut _subs: Vec<Subscription> = (fields.iter().zip(Field::ALL))
             .map(|(f, field)| {
                 let h = f.read(cx).focus_handle().clone();
                 cx.on_blur(&h, window, move |this, _, cx| {
@@ -237,8 +369,15 @@ impl Preferences {
                 })
             })
             .collect();
+        let font_search = cx.new(|cx| TextField::new("", "Search fonts…", cx).only(|_| true, 120));
+        _subs.push(cx.subscribe(&font_search, |this, _, _: &Edited, cx| {
+            this.picker_highlight = 0;
+            this.picker_scroll.scroll_to_item(0);
+            cx.notify();
+        }));
         // Pick up theme files edited since launch.
         theme::apply(&settings, cx);
+        let appearance_pill = Tween::new(appearance_ix(settings.appearance) as f32);
         Self {
             settings,
             engine,
@@ -251,6 +390,16 @@ impl Preferences {
             plugins: plugins::list(),
             tab,
             tab_pill: Tween::new(tab as f32),
+            appearance_pill,
+            appearance_focus: cx.focus_handle(),
+            accent_focus: cx.focus_handle(),
+            open_picker: None,
+            picker_highlight: 0,
+            picker_scroll: ScrollHandle::new(),
+            picker_scroll_pending: None,
+            picker_focus: cx.focus_handle(),
+            trigger_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            font_search,
             fonts: None,
             default_app: crate::macos::is_default_app(),
             _subs,
@@ -258,6 +407,8 @@ impl Preferences {
     }
 
     pub fn show_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.open_picker = None;
+        self.picker_scroll_pending = None;
         self.tab = tab;
         self.plugins = plugins::list();
         self.default_app = crate::macos::is_default_app();
@@ -472,49 +623,726 @@ impl Preferences {
         Some(row("Default torrent app", detail, t).when(!on, |r| r.child(make)))
     }
 
-    fn appearance(&self, t: &Theme, cx: &Context<Self>) -> Div {
-        let s = &self.settings;
+    fn base_theme<'a>(&self, dark: bool, themes: &'a Themes) -> Option<&'a Theme> {
+        let chosen = if dark {
+            &self.settings.dark_theme
+        } else {
+            &self.settings.light_theme
+        };
+        themes.resolve(chosen, dark).map(|r| r.theme)
+    }
+
+    fn base_theme_font(&self, t: &Theme, cx: &gpui::App) -> SharedString {
         let themes = cx.global::<Themes>();
-        let modes = [
-            (Appearance::System, "System"),
-            (Appearance::Light, "Light"),
-            (Appearance::Dark, "Dark"),
-        ];
-        let appearance = row("Appearance", "Light or dark mode; System follows macOS", t).child(
-            div().flex().gap_1().children(modes.map(|(a, label)| {
-                button(label, label, t, s.appearance == a).on_click(
-                    cx.listener(move |this, _, _, cx| this.update(cx, |s| s.appearance = a)),
-                )
-            })),
-        );
-        // One row of cards per mode.
-        let cards = |dark: bool| {
-            let chosen = if dark { &s.dark_theme } else { &s.light_theme };
-            div().flex().flex_wrap().gap_3().children(
-                themes
+        self.base_theme(t.dark, themes)
+            .map(|th| th.font.clone())
+            .unwrap_or_else(|| t.font.clone())
+    }
+
+    fn open_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_picker == Some(picker) {
+            self.close_picker(true, window, cx);
+            return;
+        }
+        self.open_picker = Some(picker);
+        self.picker_scroll = ScrollHandle::new();
+        match picker {
+            Picker::LightTheme | Picker::DarkTheme => {
+                let dark = picker == Picker::DarkTheme;
+                let chosen = if dark {
+                    &self.settings.dark_theme
+                } else {
+                    &self.settings.light_theme
+                };
+                let themes = cx.global::<Themes>();
+                let resolved_name = themes.resolve(chosen, dark).map(|r| r.name);
+                self.picker_highlight = themes
                     .list
                     .iter()
                     .filter(|(_, th)| th.dark == dark)
-                    .map(|(name, th)| {
-                        let name = name.clone();
-                        theme_card(&name, preview(th).size_full(), *chosen == name, t).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let name = name.clone();
-                                this.update(cx, |s| match dark {
-                                    true => s.dark_theme = name,
-                                    false => s.light_theme = name,
-                                })
-                            }),
-                        )
-                    }),
-            )
-        };
-        let label = |text: &'static str| div().text_color(t.muted).child(text);
+                    .position(|(n, _)| Some(n.as_str()) == resolved_name || n == chosen)
+                    .unwrap_or(0);
+                self.picker_scroll_pending = Some(self.picker_highlight);
+                self.picker_focus.focus(window);
+            }
+            Picker::Font => {
+                let mut fonts: Vec<SharedString> = cx
+                    .text_system()
+                    .all_font_names()
+                    .into_iter()
+                    // Dot-prefixed families are macOS internals.
+                    .filter(|f| !f.starts_with('.'))
+                    .map(Into::into)
+                    .collect();
+                fonts.sort_by_key(|a| a.to_lowercase());
+                fonts.dedup();
+                self.font_search.update(cx, |f, cx| f.set_text("", cx));
+                let t = Theme::of(window, cx);
+                let base_font = self.base_theme_font(&t, cx);
+                let choices = filter_fonts("", &base_font, &fonts);
+                self.picker_highlight = choices
+                    .iter()
+                    .position(|c| c.is_selected(self.settings.font.as_deref()))
+                    .unwrap_or(0);
+                self.fonts = Some(fonts);
+                self.picker_scroll_pending = Some(self.picker_highlight);
+                self.font_search.read(cx).focus_handle().focus(window);
+            }
+        }
+        cx.notify();
+    }
 
-        let swatch = |id: &'static str, color: Option<Hsla>, on: bool| {
+    fn close_picker(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_scroll_pending = None;
+        let Some(prev) = self.open_picker.take() else {
+            return;
+        };
+        if prev == Picker::Font {
+            self.font_search.update(cx, |f, cx| f.set_text("", cx));
+        }
+        if restore_focus {
+            self.trigger_focus[prev.ix()].focus(window);
+        } else if prev == Picker::Font || self.picker_focus.is_focused(window) {
+            window.blur();
+        }
+        cx.notify();
+    }
+
+    /// Keyboard navigation and Escape dismissal for whichever Appearance picker is open.
+    fn picker_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.open_picker else {
+            return;
+        };
+        let key = ev.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                self.close_picker(true, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "tab" => {
+                self.close_picker(false, window, cx);
+                return;
+            }
+            _ => {}
+        }
+        let is_font = picker == Picker::Font;
+        let is_confirm = key == "enter" || (!is_font && key == "space");
+        let is_nav = matches!(key, "up" | "down") || (!is_font && matches!(key, "home" | "end"));
+        if !is_confirm && !is_nav {
+            return;
+        }
+
+        match picker {
+            Picker::LightTheme | Picker::DarkTheme => {
+                let dark = picker == Picker::DarkTheme;
+                let names: Vec<String> = cx
+                    .global::<Themes>()
+                    .list
+                    .iter()
+                    .filter(|(_, th)| th.dark == dark)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if names.is_empty() {
+                    return;
+                }
+                if is_confirm {
+                    let ix = self.picker_highlight.min(names.len() - 1);
+                    let name = names[ix].clone();
+                    self.update(cx, |s| match dark {
+                        true => s.dark_theme = name,
+                        false => s.light_theme = name,
+                    });
+                    self.close_picker(true, window, cx);
+                } else {
+                    self.picker_highlight = step_highlight(self.picker_highlight, names.len(), key);
+                    self.picker_scroll.scroll_to_item(self.picker_highlight);
+                    cx.notify();
+                }
+            }
+            Picker::Font => {
+                let t = Theme::of(window, cx);
+                let base_font = self.base_theme_font(&t, cx);
+                let query = self.font_search.read(cx).text().to_owned();
+                let installed = self.fonts.as_deref().unwrap_or(&[]);
+                let choices = filter_fonts(&query, &base_font, installed);
+                if choices.is_empty() {
+                    if is_confirm {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if is_confirm {
+                    let ix = self.picker_highlight.min(choices.len() - 1);
+                    let font = choices[ix].to_setting();
+                    self.update(cx, |s| s.font = font);
+                    self.close_picker(true, window, cx);
+                } else {
+                    self.picker_highlight =
+                        step_highlight(self.picker_highlight, choices.len(), key);
+                    self.picker_scroll.scroll_to_item(self.picker_highlight);
+                    cx.notify();
+                }
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    /// Reusable dropdown trigger + anchored popup; only one [`Picker`] may be open at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn picker_control(
+        &self,
+        picker: Picker,
+        id: &'static str,
+        tooltip: impl Into<SharedString>,
+        content: Div,
+        menu: Option<Stateful<Div>>,
+        t: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let open = self.open_picker == Some(picker);
+        let focus = &self.trigger_focus[picker.ix()];
+        let focused = focus.is_focused(window);
+        let tooltip = tooltip.into();
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(focus)
+                    .w(px(PICKER_WIDTH))
+                    .h(px(PICKER_HEIGHT))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(t.r_md())
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(if open || focused {
+                        t.accent
+                    } else {
+                        t.border_strong
+                    })
+                    .shadow(t.lift())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .when(!open, |d| d.tooltip(tip(tooltip)))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space" | "down" | "up") {
+                            this.open_picker(picker, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_picker(picker, window, cx);
+                    }))
+                    .child(content.flex_1().min_w_0())
+                    .child(icon("caret-down", px(11.), t.muted)),
+            )
+            .when_some(menu, |d, menu| {
+                // Anchor 4px above the trigger and offset below it so SwitchAnchor flips cleanly above when near the bottom edge.
+                d.child(
+                    div().absolute().right_0().top(px(-4.)).child(
+                        deferred(
+                            anchored()
+                                .anchor(Corner::TopRight)
+                                .offset(point(px(0.), px(PICKER_HEIGHT + 8.)))
+                                .child(menu),
+                        )
+                        .with_priority(2),
+                    ),
+                )
+            })
+    }
+
+    fn theme_picker(
+        &self,
+        dark: bool,
+        themes: &Themes,
+        t: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let picker = if dark {
+            Picker::DarkTheme
+        } else {
+            Picker::LightTheme
+        };
+        let open = self.open_picker == Some(picker);
+        let chosen = if dark {
+            &self.settings.dark_theme
+        } else {
+            &self.settings.light_theme
+        };
+        let resolved = themes.resolve(chosen, dark);
+        let display_name = resolved.as_ref().map_or(chosen.as_str(), |r| r.name);
+
+        let trigger_content = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(resolved.as_ref(), |d, r| {
+                d.child(
+                    div()
+                        .w(px(28.))
+                        .h(px(18.))
+                        .flex_none()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .overflow_hidden()
+                        .child(preview(r.theme, true).size_full()),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(display_name.to_owned()),
+            );
+
+        let menu = open.then(|| {
+            let items: Vec<&(String, Theme)> = themes
+                .list
+                .iter()
+                .filter(|(_, th)| th.dark == dark)
+                .collect();
+            let highlight = self.picker_highlight.min(items.len().saturating_sub(1));
+            let menu_id = if dark {
+                "dark-theme-menu"
+            } else {
+                "light-theme-menu"
+            };
+            let list_id = if dark {
+                "dark-theme-list"
+            } else {
+                "light-theme-list"
+            };
+            div()
+                .id(menu_id)
+                .track_focus(&self.picker_focus)
+                .occlude()
+                .w(px(244.))
+                .rounded(t.r_lg())
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id(list_id)
+                        .max_h(px(264.))
+                        .p_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.picker_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(items.into_iter().enumerate().map(|(i, (name, th))| {
+                            let selected = *chosen == *name;
+                            let active = i == highlight;
+                            let name_click = name.clone();
+                            div()
+                                .id((list_id, i))
+                                .h(px(38.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .rounded(t.r_sm())
+                                .cursor_pointer()
+                                .when(active, |d| d.bg(t.hover))
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered && this.picker_highlight != i {
+                                        this.picker_highlight = i;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let name = name_click.clone();
+                                    this.update(cx, |s| match dark {
+                                        true => s.dark_theme = name,
+                                        false => s.light_theme = name,
+                                    });
+                                    this.close_picker(false, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(46.))
+                                        .h(px(28.))
+                                        .flex_none()
+                                        .rounded(t.r_sm())
+                                        .border_1()
+                                        .border_color(if selected {
+                                            t.accent
+                                        } else {
+                                            t.border_strong
+                                        })
+                                        .overflow_hidden()
+                                        .child(preview(th, false).size_full()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_center()
+                                        .when(selected, |d| {
+                                            d.child(icon("check", px(12.), t.accent))
+                                        }),
+                                )
+                        })),
+                )
+        });
+
+        let trigger_id = if dark {
+            "dark-theme-picker"
+        } else {
+            "light-theme-picker"
+        };
+        let label = if dark { "Dark theme" } else { "Light theme" };
+        let control = self.picker_control(
+            picker,
+            trigger_id,
+            display_name.to_owned(),
+            trigger_content,
+            menu,
+            t,
+            window,
+            cx,
+        );
+
+        let fallback = resolved.filter(|r| r.fell_back).map(|r| {
+            if r.wrong_mode {
+                let mode = if dark { "light" } else { "dark" };
+                format!("\"{chosen}\" is a {mode} theme; using {}", r.name)
+            } else {
+                format!("\"{chosen}\" is unavailable; using {}", r.name)
+            }
+        });
+        let mut r = row(label, "", t);
+        if let Some(note) = fallback {
+            r = div().flex().items_center().gap_4().px_4().py_3().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().text_size(px(13.)).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .line_height(px(15.))
+                            .text_color(t.checking)
+                            .child(icon("alert", px(12.), t.checking))
+                            .child(div().min_w_0().truncate().child(note)),
+                    ),
+            );
+        }
+        r.child(control)
+    }
+
+    fn font_picker(
+        &self,
+        base_font: &SharedString,
+        t: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let s = &self.settings;
+        let open = self.open_picker == Some(Picker::Font);
+        let trigger_label: SharedString = s.font.as_deref().map_or_else(
+            || "Theme default".into(),
+            |f| font_label(f).to_owned().into(),
+        );
+        let trigger_tip: SharedString = s.font.as_deref().map_or_else(
+            || format!("Theme default ({})", font_label(base_font)).into(),
+            |f| font_label(f).to_owned().into(),
+        );
+        let trigger_content = div().flex().items_center().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when_some(s.font.clone(), |d, f| d.font_family(f))
+                .child(trigger_label),
+        );
+
+        let menu = open.then(|| {
+            let query = self.font_search.read(cx).text().to_owned();
+            let installed = self.fonts.as_deref().unwrap_or(&[]);
+            let choices = filter_fonts(&query, base_font, installed);
+            let highlight = self.picker_highlight.min(choices.len().saturating_sub(1));
+            let search_focused = self.focused == Some(self.font_search.entity_id());
+            let list = if choices.is_empty() {
+                div()
+                    .id("font-picker-list")
+                    .px_3()
+                    .py_4()
+                    .text_center()
+                    .text_size(px(11.5))
+                    .text_color(t.muted)
+                    .child("No matching fonts")
+            } else {
+                div()
+                    .id("font-picker-list")
+                    .max_h(px(216.))
+                    .p_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.picker_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(choices.into_iter().enumerate().map(|(i, choice)| {
+                        let selected = choice.is_selected(s.font.as_deref());
+                        let active = i == highlight;
+                        let choice_click = choice.clone();
+                        let label_el = match &choice {
+                            FontChoice::ThemeDefault => div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .child("Theme default"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(t.muted)
+                                        .font_family(base_font.clone())
+                                        .child(font_label(base_font).to_owned()),
+                                ),
+                            FontChoice::System => div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(SharedString::from(SYSTEM_FONT))
+                                .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                .child(font_label(SYSTEM_FONT)),
+                            FontChoice::Family(f) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(f.clone())
+                                .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                .child(f.clone()),
+                        };
+                        div()
+                            .id(("font-option", i))
+                            .h(px(28.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(t.r_sm())
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(t.hover))
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered && this.picker_highlight != i {
+                                    this.picker_highlight = i;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let font = choice_click.to_setting();
+                                this.update(cx, |s| s.font = font);
+                                this.close_picker(false, window, cx);
+                            }))
+                            .child(label_el)
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_center()
+                                    .when(selected, |d| d.child(icon("check", px(12.), t.accent))),
+                            )
+                    }))
+            };
+            div()
+                .id("font-picker-menu")
+                .occlude()
+                .w(px(260.))
+                .rounded(t.r_lg())
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div().p_1p5().border_b_1().border_color(t.border).child(
+                        div()
+                            .h(px(26.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded(t.r_md())
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(if search_focused { t.accent } else { t.border })
+                            .child(icon("search", px(12.), t.muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(self.font_search.clone()),
+                            )
+                            .when(!query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("font-search-clear")
+                                        .size(px(18.))
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.text.opacity(0.08)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.font_search.update(cx, |f, cx| f.set_text("", cx));
+                                            this.picker_highlight = 0;
+                                            this.picker_scroll.scroll_to_item(0);
+                                            this.font_search.read(cx).focus_handle().focus(window);
+                                            cx.notify();
+                                        }))
+                                        .child(icon("x", px(10.), t.muted)),
+                                )
+                            }),
+                    ),
+                )
+                .child(list)
+        });
+
+        row("Font", "", t).child(self.picker_control(
+            Picker::Font,
+            "font-picker",
+            trigger_tip,
+            trigger_content,
+            menu,
+            t,
+            window,
+            cx,
+        ))
+    }
+
+    fn appearance(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> Vec<Div> {
+        let s = &self.settings;
+        let themes = cx.global::<Themes>();
+        let base_theme = self.base_theme(t.dark, themes);
+        let base_accent = base_theme.map_or(t.accent, |th| th.accent);
+        let base_font = base_theme.map_or_else(|| t.font.clone(), |th| th.font.clone());
+
+        let mode_detail = match s.appearance {
+            Appearance::System => "Follow macOS appearance",
+            Appearance::Light => "Always use light appearance",
+            Appearance::Dark => "Always use dark appearance",
+        };
+        let mode_focused = self.appearance_focus.is_focused(window);
+        let appearance_row = row("Appearance", mode_detail, t).child(
+            div()
+                .id("appearance-mode")
+                .track_focus(&self.appearance_focus)
+                .w(px(PICKER_WIDTH))
+                .flex_none()
+                .p(px(3.))
+                .rounded(t.r_lg())
+                .bg(t.elevated)
+                .border_1()
+                .border_color(if mode_focused {
+                    t.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    let ix = appearance_ix(this.settings.appearance);
+                    let next = match ev.keystroke.key.as_str() {
+                        "left" => ix.saturating_sub(1),
+                        "right" => (ix + 1).min(APPEARANCE_MODES.len() - 1),
+                        _ => return,
+                    };
+                    let mode = APPEARANCE_MODES[next].0;
+                    this.update(cx, |s| s.appearance = mode);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(
+                                    self.appearance_pill.value() / APPEARANCE_MODES.len() as f32,
+                                ))
+                                .w(relative(1.0 / APPEARANCE_MODES.len() as f32))
+                                .rounded(t.r_md())
+                                .bg(t.surface)
+                                .shadow(t.lift()),
+                        )
+                        .children(APPEARANCE_MODES.into_iter().enumerate().map(
+                            |(i, (mode, label))| {
+                                let on = s.appearance == mode;
+                                div()
+                                    .id(("appearance", i))
+                                    .flex_1()
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(t.r_md())
+                                    .text_size(px(11.5))
+                                    .cursor_pointer()
+                                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .when(!on, |d| {
+                                        d.text_color(t.muted).hover(|s| s.text_color(t.text))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update(cx, |s| s.appearance = mode)
+                                    }))
+                            },
+                        )),
+                ),
+        );
+
+        let swatch = |id: &'static str, name: &'static str, color: Option<Hsla>, on: bool| {
             div()
                 .id(id)
-                .size(px(22.))
+                .size(px(20.))
                 .p(px(2.))
                 .rounded_full()
                 .border_2()
@@ -523,163 +1351,180 @@ impl Preferences {
                 } else {
                     gpui::transparent_black()
                 })
+                .cursor_pointer()
+                .when(!on, |d| d.hover(|s| s.border_color(t.border_strong)))
+                .tooltip(tip(name))
                 .child(match color {
                     Some(c) => div().size_full().rounded_full().bg(c),
-                    // Theme default: a ring in the theme's own accent.
+                    // Theme default: ringed dot in the active theme's own accent.
                     None => div()
                         .size_full()
                         .rounded_full()
                         .border_2()
-                        .border_color(t.faint),
+                        .border_color(base_accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(5.)).rounded_full().bg(base_accent)),
                 })
         };
-        let accents = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().w(px(64.)).text_color(t.muted).child("Accent"))
-            .child(
-                swatch("accent-theme", None, s.accent.is_none())
-                    .tooltip(tip("Theme default"))
-                    .on_click(cx.listener(|this, _, _, cx| this.update(cx, |s| s.accent = None))),
-            )
-            .children(ACCENTS.map(|hex| {
-                let color = Rgba::try_from(hex).ok().map(Hsla::from);
-                let on = s
-                    .accent
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(hex));
-                swatch(hex, color, on).on_click(cx.listener(move |this, _, _, cx| {
-                    this.update(cx, |s| s.accent = Some(hex.into()))
-                }))
-            }));
-
-        let font = row(
-            "Font",
-            s.font.as_deref().map_or_else(
-                || format!("Theme default ({})", font_label(&t.font)),
-                |f| font_label(f).into(),
-            ),
-            t,
-        )
-        .child(
-            button(
-                "font-choose",
-                if self.fonts.is_some() {
-                    "Done"
-                } else {
-                    "Choose…"
-                },
-                t,
-                false,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.fonts = match this.fonts {
-                    Some(_) => None,
-                    None => Some(
-                        cx.text_system()
-                            .all_font_names()
-                            .into_iter()
-                            // Dot-prefixed families are macOS internals.
-                            .filter(|f| !f.starts_with('.'))
-                            .map(Into::into)
-                            .collect(),
-                    ),
-                };
-                cx.notify();
-            })),
-        );
-        let font_list = self.fonts.as_ref().map(|fonts| {
-            let item = |id: usize, label: SharedString, family: Option<SharedString>| {
-                let on = s.font.as_deref() == family.as_ref().map(|f| f.as_ref());
-                div()
-                    .id(("font", id))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_1()
-                    .when_some(family.clone(), |d, f| d.font_family(f))
-                    .hover(|d| d.bg(t.hover))
-                    .child(div().flex_1().truncate().child(label))
-                    .when(on, |d| d.child(icon("check", px(12.), t.accent)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let f = family.as_ref().map(|f| f.to_string());
-                        this.update(cx, |s| s.font = f)
-                    }))
-            };
+        let custom_accent = s
+            .accent
+            .as_deref()
+            .filter(|a| !ACCENTS.iter().any(|hex| a.eq_ignore_ascii_case(hex)));
+        let accent_detail = custom_accent.map_or_else(String::new, |hex| format!("Custom ({hex})"));
+        let accent_focused = self.accent_focus.is_focused(window);
+        let accents_row = row("Accent color", accent_detail, t).child(
             div()
-                .id("font-list")
-                .max_h(px(240.))
-                .py_1()
-                .overflow_y_scroll()
-                .child(item(0, "Theme default".into(), None))
-                .child(item(
-                    1,
-                    font_label(SYSTEM_FONT).into(),
-                    Some(SYSTEM_FONT.into()),
-                ))
-                .children(
-                    fonts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| item(i + 2, f.clone(), Some(f.clone()))),
+                .id("accent-swatches")
+                .track_focus(&self.accent_focus)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .p(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(if accent_focused {
+                    t.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    let delta = match ev.keystroke.key.as_str() {
+                        "left" => -1,
+                        "right" => 1,
+                        _ => return,
+                    };
+                    let next = step_accent(this.settings.accent.as_deref(), delta);
+                    this.update(cx, |s| s.accent = next);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    swatch("accent-theme", "Theme default", None, s.accent.is_none()).on_click(
+                        cx.listener(|this, _, _, cx| this.update(cx, |s| s.accent = None)),
+                    ),
                 )
-        });
+                .children(ACCENTS.into_iter().zip(ACCENT_NAMES).map(|(hex, name)| {
+                    let color = Rgba::try_from(hex).ok().map(Hsla::from);
+                    let on = s
+                        .accent
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(hex));
+                    swatch(hex, name, color, on).on_click(cx.listener(move |this, _, _, cx| {
+                        this.update(cx, |s| s.accent = Some(hex.into()))
+                    }))
+                })),
+        );
 
-        let errors = themes.errors.clone();
-        section(
+        let appearance_section = section(
             "APPEARANCE",
             vec![
-                appearance,
-                div()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(label("Light theme"))
-                    .child(cards(false))
-                    .child(label("Dark theme"))
-                    .child(cards(true))
-                    .child(accents),
-                font,
-            ]
-            .into_iter()
-            .chain(font_list.map(|l| div().child(l)))
-            .chain([
-                row("Animations", "Also off while macOS Reduce motion is on", t)
-                    .child(self.switch("animations", s.animations, t, cx, |s, v| s.animations = v)),
-                row(
-                    "Custom themes",
-                    "JSON files; set any color, \"font\" or \"radius\" on top of \"extends\"",
-                    t,
-                )
-                .child(
-                    button("themes-folder", "Show in Finder", t, false)
-                        .on_click(|_, _, cx| cx.reveal_path(&themes_dir().join("Custom.json"))),
-                )
-                .child(
-                    button("themes-reload", "Reload", t, false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            theme::apply(&this.settings, cx);
-                            cx.notify();
-                        },
-                    )),
-                ),
-            ])
-            .chain((!errors.is_empty()).then(|| {
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .gap_2()
-                    .text_color(t.error)
-                    .child(icon("alert", px(14.), t.error))
-                    .child(div().flex_1().flex().flex_col().gap_1().children(errors))
-            }))
-            .collect(),
+                appearance_row,
+                self.theme_picker(false, themes, t, window, cx),
+                self.theme_picker(true, themes, t, window, cx),
+                accents_row,
+            ],
             t,
+        );
+
+        let animations_detail = if theme::system_reduces_motion() {
+            "Respects macOS Reduce Motion · Currently on"
+        } else {
+            "Respects macOS Reduce Motion"
+        };
+        let interface_section = section(
+            "INTERFACE",
+            vec![
+                self.font_picker(&base_font, t, window, cx),
+                row("Animations", animations_detail, t).child(self.switch(
+                    "animations",
+                    s.animations,
+                    t,
+                    cx,
+                    |s, v| s.animations = v,
+                )),
+            ],
+            t,
+        );
+
+        let errors = themes.errors.clone();
+        let custom_rows: Vec<Div> = std::iter::once(
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .child("Install and customize themes using JSON files."),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(15.))
+                                .text_color(t.muted)
+                                .child(
+                                    "Set any color, \"font\", or \"radius\" on top of \"extends\".",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("themes-folder", "Show in Finder", t, false).on_click(
+                                |_, _, cx| {
+                                    let dir = themes_dir();
+                                    let sample = dir.join("Custom.json");
+                                    cx.reveal_path(if sample.exists() { &sample } else { &dir });
+                                },
+                            ),
+                        )
+                        .child(
+                            button("themes-reload", "Reload", t, false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    theme::apply(&this.settings, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                ),
         )
+        .chain((!errors.is_empty()).then(|| {
+            div()
+                .px_4()
+                .py_3()
+                .flex()
+                .items_start()
+                .gap_2()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(t.error)
+                .child(icon("alert", px(14.), t.error))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(errors),
+                )
+        }))
+        .collect();
+        let custom_section = section("CUSTOM THEMES", custom_rows, t);
+
+        vec![appearance_section, interface_section, custom_section]
     }
 
     fn plugins(&self, t: &Theme, cx: &Context<Self>) -> Div {
@@ -1022,13 +1867,27 @@ impl Render for Preferences {
             .fields
             .iter()
             .chain(self.plugin_fields.iter().map(|(_, f)| f))
-            .chain(&self.feed))
+            .chain(&self.feed)
+            .chain(std::iter::once(&self.font_search)))
         .find(|f| f.read(cx).focus_handle().is_focused(window))
         .map(|f| f.entity_id());
-        // Follows `tab` wherever it's set (clicks, show_tab); set() is a no-op unless the target changes.
+        // Follows `tab` and `appearance` wherever they're set; set() is a no-op unless the target changes.
         self.tab_pill.set(self.tab as f32, 240, t.motion);
-        if self.tab_pill.moving() {
+        self.appearance_pill.set(
+            appearance_ix(self.settings.appearance) as f32,
+            240,
+            t.motion,
+        );
+        if self.tab_pill.moving() || self.appearance_pill.moving() {
             window.request_animation_frame();
+        }
+        if let Some(ix) = self.picker_scroll_pending {
+            if self.picker_scroll.bounds().size.height > px(0.) {
+                self.picker_scroll.scroll_to_item(ix);
+                self.picker_scroll_pending = None;
+            } else {
+                window.request_animation_frame();
+            }
         }
         let s = &self.settings;
         let port_detail = match self.engine.listen_port() {
@@ -1473,7 +2332,7 @@ impl Render for Preferences {
         };
         let body = match self.tab {
             0 => vec![general(), transfers(), seeding()],
-            1 => vec![self.appearance(&t, cx)],
+            1 => self.appearance(&t, window, cx),
             2 => bandwidth(),
             3 => vec![network()],
             RSS_TAB => self.rss(&t, cx),
@@ -1484,6 +2343,7 @@ impl Render for Preferences {
             .size_full()
             .flex()
             .flex_col()
+            .capture_key_down(cx.listener(Self::picker_key))
             // Clicking anywhere outside a field ends its edit (blur commits it).
             .on_mouse_down(MouseButton::Left, |_, window, _| window.blur())
             .bg(t.bg)
@@ -1539,6 +2399,7 @@ impl Render for Preferences {
                                     })
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_picker(false, window, cx);
                                         window.blur();
                                         this.tab = i;
                                         cx.notify();
@@ -1571,6 +2432,31 @@ impl Render for Preferences {
                         )
                     }),
             )
+            .when(self.open_picker.is_some(), |d| {
+                // Clicking anywhere outside the open picker closes it without activating what's underneath.
+                d.child(
+                    deferred(
+                        div()
+                            .id("picker-backdrop")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_picker(false, window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_picker(false, window, cx);
+                                }),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            })
     }
 }
 
@@ -1637,81 +2523,54 @@ fn no_switch() -> Div {
     div().w(px(34.)).flex_none()
 }
 
-/// A selectable theme: a miniature of the main window above its name.
-fn theme_card(name: &str, preview: Div, on: bool, t: &Theme) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("theme-{name}")))
-        .w(px(140.))
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .child(
-            div()
-                .h(px(64.))
-                .p(px(2.))
-                .rounded(t.r_lg())
-                .border_2()
-                .border_color(if on { t.accent } else { t.border })
-                .shadow(t.lift())
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(t.r_sm())
-                        .overflow_hidden()
-                        .child(preview),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(px(11.5))
-                .when(on, |d| {
-                    d.font_weight(FontWeight::MEDIUM)
-                        .child(icon("check", px(12.), t.accent))
-                })
-                .when(!on, |d| d.text_color(t.muted))
-                .child(div().min_w_0().truncate().child(name.to_owned())),
-        )
-}
-
 /// The theme's own colors (they are the content here, so no tokens): sidebar, two transfers, accent.
-fn preview(th: &Theme) -> Div {
-    let line = |w: f32, c: Hsla| div().h(px(3.)).w(px(w)).rounded_full().bg(c);
+fn preview(th: &Theme, compact: bool) -> Div {
+    let sidebar_w = if compact { 0.30 } else { 0.28 };
+    let line_h = if compact { 1.5 } else { 2.0 };
+    let pad = if compact { 2.0 } else { 3.0 };
+    let line = |w: f32, c: Hsla| div().h(px(line_h)).w(relative(w)).rounded_full().bg(c);
     div()
         .flex()
         .bg(th.bg)
         .child(
             div()
-                .w(px(34.))
+                .w(relative(sidebar_w))
                 .h_full()
-                .p_1p5()
+                .p(px(pad))
                 .flex()
                 .flex_col()
-                .gap_1()
+                .justify_center()
+                .gap(px(if compact { 1.5 } else { 2.0 }))
                 .bg(th.sidebar)
-                .child(line(16., th.accent))
-                .child(line(20., th.faint))
-                .child(line(14., th.faint)),
+                .child(line(0.75, th.accent))
+                .child(line(0.90, th.faint))
+                .child(line(0.55, th.faint)),
         )
-        .child(div().flex_1().p_2().flex().flex_col().gap_2().children(
-            [(0.7, th.down), (0.35, th.up)].map(|(f, c)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(line(44., th.text.opacity(0.75)))
-                    .child(
-                        div()
-                            .h(px(3.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(th.elevated)
-                            .child(div().h_full().w(relative(f)).rounded_full().bg(c)),
-                    )
-            }),
-        ))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .p(px(pad))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(if compact { 2.5 } else { 3.0 }))
+                .children([(0.7, th.down), (0.35, th.up)].map(|(f, c)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .when(!compact, |d| d.child(line(0.72, th.text.opacity(0.75))))
+                        .child(
+                            div()
+                                .h(px(2.0))
+                                .w_full()
+                                .rounded_full()
+                                .bg(th.elevated)
+                                .child(div().h_full().w(relative(f)).rounded_full().bg(c)),
+                        )
+                })),
+        )
 }
 
 #[cfg(test)]
@@ -1727,5 +2586,87 @@ mod tests {
         assert_eq!(parse_time("24:00"), None);
         assert_eq!(parse_time("9:60"), None);
         assert_eq!(hhmm(570), "09:30");
+    }
+
+    #[test]
+    fn font_filtering_and_selection() {
+        let installed: Vec<SharedString> = ["Figtree", "Helvetica Neue", "Menlo"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+        let all = filter_fonts("", "Figtree", &installed);
+        assert_eq!(
+            all,
+            vec![
+                FontChoice::ThemeDefault,
+                FontChoice::System,
+                FontChoice::Family("Figtree".into()),
+                FontChoice::Family("Helvetica Neue".into()),
+                FontChoice::Family("Menlo".into()),
+            ]
+        );
+
+        // Matches installed font case-insensitively.
+        assert_eq!(
+            filter_fonts("helv", "Figtree", &installed),
+            vec![FontChoice::Family("Helvetica Neue".into())]
+        );
+
+        // Matches Theme default by either "default" or the theme's own font name.
+        assert_eq!(
+            filter_fonts("fig", "Figtree", &installed),
+            vec![
+                FontChoice::ThemeDefault,
+                FontChoice::Family("Figtree".into()),
+            ]
+        );
+
+        // Matches System (SF Pro).
+        assert_eq!(
+            filter_fonts("sf pro", "Figtree", &installed),
+            vec![FontChoice::System]
+        );
+
+        // Empty result for unmatched query.
+        assert!(filter_fonts("zzzz-no-font", "Figtree", &installed).is_empty());
+
+        // Setting round-trip.
+        assert_eq!(FontChoice::ThemeDefault.to_setting(), None);
+        assert!(FontChoice::ThemeDefault.is_selected(None));
+        assert!(!FontChoice::ThemeDefault.is_selected(Some(SYSTEM_FONT)));
+        assert_eq!(
+            FontChoice::System.to_setting().as_deref(),
+            Some(SYSTEM_FONT)
+        );
+        assert!(FontChoice::System.is_selected(Some(SYSTEM_FONT)));
+        let menlo = FontChoice::Family("Menlo".into());
+        assert_eq!(menlo.to_setting().as_deref(), Some("Menlo"));
+        assert!(menlo.is_selected(Some("Menlo")));
+    }
+
+    #[test]
+    fn keyboard_navigation_helpers() {
+        assert_eq!(step_highlight(0, 0, "down"), 0);
+        assert_eq!(step_highlight(0, 4, "up"), 0);
+        assert_eq!(step_highlight(0, 4, "down"), 1);
+        assert_eq!(step_highlight(3, 4, "down"), 3);
+        assert_eq!(step_highlight(2, 4, "home"), 0);
+        assert_eq!(step_highlight(0, 4, "end"), 3);
+        assert_eq!(step_highlight(99, 4, "up"), 2);
+
+        assert_eq!(step_accent(None, -1), None);
+        assert_eq!(step_accent(None, 1).as_deref(), Some(ACCENTS[0]));
+        assert_eq!(step_accent(Some(ACCENTS[0]), -1), None);
+        assert_eq!(
+            step_accent(Some(ACCENTS[ACCENTS.len() - 1]), 1).as_deref(),
+            Some(ACCENTS[ACCENTS.len() - 1])
+        );
+        // Case-insensitive match and fallback for custom hex.
+        assert_eq!(
+            step_accent(Some(&ACCENTS[0].to_uppercase()), 1).as_deref(),
+            Some(ACCENTS[1])
+        );
+        assert_eq!(step_accent(Some("#123456"), 1).as_deref(), Some(ACCENTS[0]));
     }
 }
