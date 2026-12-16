@@ -2367,6 +2367,8 @@ impl Render for Preferences {
                     .p(px(3.))
                     .rounded(t.r_lg())
                     .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.border)
                     .child(
                         div()
                             .relative()
@@ -2380,6 +2382,8 @@ impl Render for Preferences {
                                     .w(relative(1.0 / TABS.len() as f32))
                                     .rounded(t.r_md())
                                     .bg(t.raised(t.surface))
+                                    .border_1()
+                                    .border_color(t.border_strong)
                                     .shadow(t.lift()),
                             )
                             .children(TABS.iter().enumerate().map(|(i, &label)| {

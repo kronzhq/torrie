@@ -1647,6 +1647,8 @@ impl MainWindow {
                     .p(px(3.))
                     .rounded(t.r_lg())
                     .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.border)
                     .child(
                         div()
                             .relative()
@@ -1660,6 +1662,8 @@ impl MainWindow {
                                     .w(relative(1.0 / n))
                                     .rounded(t.r_md())
                                     .bg(t.raised(t.surface))
+                                    .border_1()
+                                    .border_color(t.border_strong)
                                     .shadow(t.lift()),
                             )
                             .children(tabs.into_iter().enumerate().map(|(i, (tab, label))| {

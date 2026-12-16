@@ -627,6 +627,11 @@ impl Theme {
         }
     }
 
+    /// Consistent inset treatment for fields and wells.
+    pub fn inset(&self) -> gpui::Background {
+        bevel(self.bg.blend(self.surface.opacity(0.32)), self.bg)
+    }
+
     // Shade away from the label at both the resting and hovered ends of the gradient.
     fn accent_edge(&self) -> Hsla {
         let light = if self.on_accent() == gpui::white() {
@@ -799,8 +804,8 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, t: &Theme) -> Stateful<
         .justify_center()
         .rounded(t.r_md())
         // Translucent so hover stays visible on any row fill (selected rows use `elevated`).
-        .hover(|s| s.bg(t.text.opacity(0.08)))
-        .active(|s| s.bg(t.text.opacity(0.14)))
+        .hover(|s| s.bg(t.tint(t.text)))
+        .active(|s| s.bg(t.tint(t.text).opacity(1.5)))
         .child(icon(name, px(15.), t.muted))
 }
 
@@ -829,8 +834,8 @@ pub fn button(
         // Text sits 1px high, like a key cap.
         .pb(px(1.))
         .rounded(t.r_md())
-        .border_1()
         .shadow(t.lift())
+        .active(|s| s.shadow_none())
         .font_weight(gpui::FontWeight::MEDIUM)
         .child(label.into());
     if primary {
@@ -841,12 +846,12 @@ pub fn button(
             (edge, accent)
         };
         el.bg(bevel(top, bottom))
-            .border_color(bottom.blend(gpui::black().opacity(0.16)))
             .text_color(t.on_accent())
-            .hover(move |s| s.bg(edge))
+            .hover(move |s| s.bg(bevel(top, edge)))
             .active(move |s| s.bg(bevel(bottom, top)).shadow_none())
     } else {
         el.bg(t.raised(t.elevated))
+            .border_1()
             .border_color(t.border_strong)
             .text_color(t.text)
             .hover(|s| s.bg(t.hover))
@@ -862,7 +867,12 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Theme) -> Stateful<Div> {
         .flex_none()
         .p(px(2.))
         .rounded_full()
-        .bg(if on { t.accent } else { t.border_strong })
+        .bg(if on {
+            bevel(t.accent_edge(), t.accent)
+        } else {
+            t.inset()
+        })
+        .shadow(t.lift())
         .flex()
         .when(on, |d| d.justify_end())
         .child(
@@ -884,7 +894,8 @@ pub fn checkbox(id: impl Into<ElementId>, on: bool, t: &Theme) -> Stateful<Div> 
         .justify_center()
         .rounded(t.r_sm())
         .border_1()
-        .border_color(if on { t.accent } else { t.faint })
+        .border_color(if on { t.accent } else { t.border_strong })
+        .bg(t.inset())
         .when(on, |d| {
             d.bg(t.accent)
                 .shadow(t.lift())
