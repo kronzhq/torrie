@@ -34,6 +34,7 @@
   <!-- docs -->
   <nav>
     <a class="group" href="#getting-started">Getting started</a>
+    <a href="#rss-feeds">RSS feeds</a>
     <a class="group" href="#remote-control">Remote control</a>
     <a href="#web-remote">Web remote</a>
     <a href="#security">Security</a>
@@ -84,6 +85,11 @@
 <li><a href="#plugins">Plugins</a>: hooks, plugin processes, packages and recipes.</li>
 </ul>
 <!-- These files are also the website's docs page: after editing, run `uv run site/build.py` to rebuild site/docs.html. -->
+
+<h2 id="rss-feeds">RSS feeds</h2>
+<p>Open <strong>Settings → RSS → Add Feed</strong> and enter an HTTP or HTTPS URL for an RSS or Atom feed. Repeat for each subscription. Use <strong>Edit</strong> to change a URL or its rules, or <strong>×</strong> to remove a subscription.</p>
+<p>Choose <strong>Add Rule</strong> to filter titles. Each rule matches all its words in any order, ignoring case. For example, separate rules for <code>nature 1080p</code> and <code>history 720p</code> accept either combination. An item that matches both downloads once. With no rules, Torrie adds every new item.</p>
+<p>Torrie skips the backlog on the first successful check of a URL, then checks every 15 minutes while running. The RSS tab shows the latest check for each feed.</p>
 </section>
 <section>
 <h1 id="remote-control">Remote control</h1>

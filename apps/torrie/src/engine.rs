@@ -1048,6 +1048,7 @@ impl Ops {
 type SpeedSamples = VecDeque<(Instant, u64, u64)>;
 
 pub struct Engine {
+    pub rss: crate::rss::Monitor,
     rt: Runtime,
     pub session: Arc<Session>,
     /// Failures the window shows, oldest first, until dismissed (see [`Engine::report`]).
@@ -1195,6 +1196,7 @@ impl Engine {
             rt,
             session,
             errors,
+            rss: Default::default(),
             pending: Default::default(),
             reviews: Default::default(),
             duplicates: Default::default(),
@@ -1304,9 +1306,14 @@ impl Engine {
         }
     }
     pub fn try_update_settings(&self, f: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
-        let old = self.settings().network().6;
+        let before = self.settings();
+        let old = before.network().6;
         update(&self.session, &self.settings, f)?;
-        let new = self.settings().network().6;
+        let after = self.settings();
+        if before.rss_feeds != after.rss_feeds {
+            self.rss.changed.notify_one();
+        }
+        let new = after.network().6;
         if new.is_some() && new != old {
             self.refresh_blocklist(true);
         }
@@ -1972,6 +1979,7 @@ impl Engine {
             rt,
             session,
             errors,
+            rss: Default::default(),
             pending: Default::default(),
             reviews: Default::default(),
             duplicates: Default::default(),

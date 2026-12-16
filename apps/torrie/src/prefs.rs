@@ -13,6 +13,7 @@ use crate::{
     engine::{Appearance, Engine, Settings},
     field::TextField,
     plugins::{self, Kind, Plugin, Setting},
+    rss::Feed,
     theme::{self, *},
     window::drag_region,
 };
@@ -93,16 +94,24 @@ impl Field {
     }
 }
 
-const TABS: [&str; 5] = ["General", "Appearance", "Bandwidth", "Network", "Plugins"];
-pub const PLUGINS_TAB: usize = 4;
+const TABS: [&str; 6] = [
+    "General",
+    "Appearance",
+    "Bandwidth",
+    "Network",
+    "RSS",
+    "Plugins",
+];
+const RSS_TAB: usize = 4;
+pub const PLUGINS_TAB: usize = 5;
 
 /// What a text field edits: one of Torrie's settings, or a plugin's (plugin id, setting key).
 #[derive(Clone, PartialEq)]
 enum Target {
     Builtin(Field),
     Plugin(String, String),
-    /// The new RSS feed's URL (false) or filter (true), not saved until it's added.
-    NewFeed(bool),
+    /// Index zero edits the URL. Each subsequent field edits one rule.
+    FeedField(usize),
 }
 
 fn hhmm(minutes: u16) -> String {
@@ -140,8 +149,10 @@ pub struct Preferences {
     fields: Vec<Entity<TextField>>,
     /// Plugins' text settings, made as they're first shown; each commits when it loses focus.
     plugin_fields: Vec<(Target, Entity<TextField>)>,
-    /// A new RSS feed's URL and filter.
-    feed: [Entity<TextField>; 2],
+    /// Empty while browsing subscriptions.
+    feed: Vec<Entity<TextField>>,
+    editing: Option<Feed>,
+    feed_error: Option<String>,
     /// The field typed into, as of this render (for its outline).
     focused: Option<EntityId>,
     /// Read when the window opens and on Reload.
@@ -171,6 +182,12 @@ impl Preferences {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let sync = |this: &mut Self, cx: &mut Context<Self>| {
                     crate::macos::sync_login_item(&this.engine);
+                    if this.tab == RSS_TAB
+                        && this.feed.is_empty()
+                        && !this.settings.rss_feeds.is_empty()
+                    {
+                        cx.notify();
+                    }
                     let current = this.engine.settings();
                     if this.settings != current {
                         for (input, field) in this.fields.iter().zip(Field::ALL) {
@@ -220,10 +237,6 @@ impl Preferences {
                 })
             })
             .collect();
-        let feed = [
-            cx.new(|cx| TextField::new("", "https://…/rss", cx).only(|_| true, 2000)),
-            cx.new(|cx| TextField::new("", "Words to match", cx).only(|_| true, 500)),
-        ];
         // Pick up theme files edited since launch.
         theme::apply(&settings, cx);
         Self {
@@ -231,7 +244,9 @@ impl Preferences {
             engine,
             fields,
             plugin_fields: vec![],
-            feed,
+            feed: vec![],
+            editing: None,
+            feed_error: None,
             focused: None,
             plugins: plugins::list(),
             tab,
@@ -260,7 +275,7 @@ impl Preferences {
     fn text_field(&self, target: &Target) -> Option<&Entity<TextField>> {
         match target {
             Target::Builtin(field) => Some(&self.fields[*field as usize]),
-            Target::NewFeed(filter) => Some(&self.feed[*filter as usize]),
+            Target::FeedField(i) => self.feed.get(*i),
             _ => (self.plugin_fields.iter()).find_map(|(t, f)| (t == target).then_some(f)),
         }
     }
@@ -276,7 +291,7 @@ impl Preferences {
                 .find(|s| s.key == *key)
                 .map(|s| plugins::text(&plugins::value(id, s, &self.settings)))
                 .unwrap_or_default(),
-            Target::NewFeed(_) => String::new(),
+            Target::FeedField(_) => String::new(),
         }
     }
 
@@ -289,7 +304,7 @@ impl Preferences {
     }
 
     fn commit(&mut self, target: &Target, cx: &mut Context<Self>) {
-        if matches!(target, Target::NewFeed(_)) {
+        if matches!(target, Target::FeedField(_)) {
             return; // kept until Add
         }
         let Some(text) = self
@@ -361,7 +376,7 @@ impl Preferences {
         cx: &mut Context<Self>,
     ) {
         match ev.keystroke.key.as_str() {
-            "enter" if matches!(target, Target::NewFeed(_)) => self.add_feed(cx),
+            "enter" if matches!(target, Target::FeedField(_)) => self.save_feed(cx),
             "enter" | "tab" => {}
             "escape" => self.show(target, cx),
             _ => return,
@@ -395,9 +410,10 @@ impl Preferences {
         let focused = self.focused == Some(input.entity_id());
         // Plugins' text settings are wider.
         let w = match (&target, suffix.is_empty()) {
-            (Target::Plugin(..) | Target::Builtin(Field::BlocklistUrl) | Target::NewFeed(_), _) => {
-                200.
-            }
+            (
+                Target::Plugin(..) | Target::Builtin(Field::BlocklistUrl) | Target::FeedField(_),
+                _,
+            ) => 200.,
             (_, true) => 92.,
             (_, false) => 120.,
         };
@@ -793,25 +809,189 @@ impl Preferences {
         }
     }
 
-    /// Asks for a folder and hands it to `chosen`.
-    /// Adds the feed typed in, if it's a web address, and clears the fields.
-    fn add_feed(&mut self, cx: &mut Context<Self>) {
-        let [url, filter] = self
-            .feed
-            .clone()
-            .map(|f| f.read(cx).text().trim().to_owned());
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return;
-        }
-        self.update(cx, |s| {
-            s.rss_feeds.retain(|f| f.url != url);
-            s.rss_feeds.push(crate::rss::Feed { url, filter });
-        });
-        for f in self.feed.clone() {
-            f.update(cx, |f, cx| f.set_text("", cx));
-        }
+    fn rule_field(text: &str, cx: &mut Context<Self>) -> Entity<TextField> {
+        cx.new(|cx| TextField::new(text, "Words to match", cx).only(|_| true, 500))
     }
 
+    fn edit_feed(&mut self, original: Option<Feed>, cx: &mut Context<Self>) {
+        let url = original
+            .as_ref()
+            .map(|f| f.url.as_str())
+            .unwrap_or_default();
+        self.feed =
+            vec![cx.new(|cx| TextField::new(url, "https://…/rss", cx).only(|_| true, 2000))];
+        if let Some(f) = &original {
+            for rule in f.rules() {
+                self.feed.push(Self::rule_field(rule, cx));
+            }
+        }
+        self.editing = original;
+        self.feed_error = None;
+        cx.notify();
+    }
+
+    fn close_editor(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.feed.clear();
+        self.feed_error = None;
+        cx.notify();
+    }
+
+    fn save_feed(&mut self, cx: &mut Context<Self>) {
+        let Some((url, fields)) = self.feed.split_first() else {
+            return;
+        };
+        let mut rules = fields
+            .iter()
+            .map(|f| f.read(cx).text().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let feed = Feed {
+            url: url.read(cx).text().trim().to_owned(),
+            filter: rules.next().unwrap_or_default(),
+            additional_rules: rules.collect(),
+        };
+        self.feed_error = None;
+        let result = self.engine.try_update_settings(|s| {
+            if let Some(original) = &self.editing {
+                if let Some(entry) = s.rss_feeds.iter_mut().find(|f| *f == original) {
+                    *entry = feed;
+                } else {
+                    self.feed_error = Some("Feed changed elsewhere. Cancel and reopen it.".into());
+                }
+            } else {
+                s.rss_feeds.push(feed);
+            }
+        });
+        self.settings = self.engine.settings();
+        if let Err(e) = result {
+            self.feed_error = Some(e.to_string());
+        } else if self.feed_error.is_none() {
+            self.close_editor(cx);
+        }
+        cx.notify();
+    }
+
+    fn rss(&self, t: &Theme, cx: &Context<Self>) -> Vec<Div> {
+        if self.feed.is_empty() {
+            let feeds = &self.settings.rss_feeds;
+            let mut rows = vec![
+                row(
+                    if feeds.is_empty() {
+                        "No feeds yet"
+                    } else {
+                        "Subscriptions"
+                    },
+                    "Checks for new items every 15 minutes",
+                    t,
+                )
+                .child(
+                    button("feed-add", "Add Feed", t, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_feed(None, cx))),
+                ),
+            ];
+            for (i, feed) in feeds.iter().enumerate() {
+                let original = feed.clone();
+                let url = feed.url.clone();
+                let rules = feed.rules().collect::<Vec<_>>();
+                let summary = if rules.is_empty() {
+                    "All new items".into()
+                } else {
+                    rules.join("  OR  ")
+                };
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().truncate().text_size(px(13.)).child(feed.url.clone()))
+                                .child(div().truncate().text_color(t.muted).child(summary))
+                                .child(
+                                    div()
+                                        .text_color(t.muted)
+                                        .child(self.engine.rss.status(&feed.url)),
+                                ),
+                        )
+                        .child(
+                            button(("feed-edit", i), "Edit", t, false).on_click(cx.listener(
+                                move |this, _, _, cx| this.edit_feed(Some(original.clone()), cx),
+                            )),
+                        )
+                        .child(
+                            icon_button(("feed-remove", i), "x", t)
+                                .tooltip(tip("Remove feed"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update(cx, |s| s.rss_feeds.retain(|f| f.url != url))
+                                })),
+                        ),
+                );
+            }
+            return vec![section("RSS feeds", rows, t)];
+        }
+        let editing = self.editing.is_some();
+        let mut rows = vec![
+            row("Feed URL", "RSS or Atom over HTTP or HTTPS", t).child(self.input(
+                Target::FeedField(0),
+                "",
+                true,
+                t,
+                cx,
+            )),
+        ];
+        rows.push(row("Download rules", "A title must contain every word in at least one rule. Leave rules empty to download all new items.", t)
+            .child(button("rule-add", "Add Rule", t, false).on_click(cx.listener(|this, _, _, cx| {
+                this.feed.push(Self::rule_field("", cx));
+                cx.notify();
+            }))));
+        for i in 1..self.feed.len() {
+            rows.push(
+                row(format!("Rule {i}"), "", t)
+                    .child(self.input(Target::FeedField(i), "", true, t, cx))
+                    .child(
+                        icon_button(("rule-remove", i), "x", t)
+                            .tooltip(tip("Remove rule"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.feed.remove(i);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if let Some(error) = &self.feed_error {
+            rows.push(div().px_4().py_3().text_color(t.error).child(error.clone()));
+        }
+        rows.push(
+            row("New items only", "The first check skips existing items.", t)
+                .child(
+                    button("feed-cancel", "Cancel", t, false)
+                        .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx))),
+                )
+                .child(
+                    button(
+                        "feed-save",
+                        if editing { "Save" } else { "Add Feed" },
+                        t,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.save_feed(cx))),
+                ),
+        );
+        vec![section(
+            if editing { "Edit feed" } else { "New feed" },
+            rows,
+            t,
+        )]
+    }
+
+    /// Asks for a folder and hands it to `chosen`.
     fn choose_folder(
         &mut self,
         cx: &mut Context<Self>,
@@ -1291,58 +1471,12 @@ impl Render for Preferences {
                 &t,
             )
         };
-        let rss = || {
-            let feeds = s.rss_feeds.iter().enumerate().map(|(i, f)| {
-                let url = f.url.clone();
-                let filter = if f.filter.is_empty() {
-                    "Every new item".into()
-                } else {
-                    format!("Titles with: {}", f.filter)
-                };
-                row(f.url.clone(), filter, &t).child(
-                    icon_button(("feed-remove", i), "x", &t)
-                        .tooltip(tip("Remove"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update(cx, |s| s.rss_feeds.retain(|feed| feed.url != url))
-                        })),
-                )
-            });
-            section(
-                "RSS",
-                feeds
-                    .chain([
-                        row(
-                            "Add a feed",
-                            "New items are added as they appear, checked every 15 minutes",
-                            &t,
-                        )
-                        .child(self.input(
-                            Target::NewFeed(false),
-                            "",
-                            true,
-                            &t,
-                            cx,
-                        )),
-                        row(
-                            "Only titles with",
-                            "Words, in any case; empty takes every item",
-                            &t,
-                        )
-                        .child(self.input(Target::NewFeed(true), "", true, &t, cx))
-                        .child(
-                            button("feed-add", "Add", &t, false)
-                                .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
-                        ),
-                    ])
-                    .collect(),
-                &t,
-            )
-        };
         let body = match self.tab {
-            0 => vec![general(), transfers(), seeding(), rss()],
+            0 => vec![general(), transfers(), seeding()],
             1 => vec![self.appearance(&t, cx)],
             2 => bandwidth(),
             3 => vec![network()],
+            RSS_TAB => self.rss(&t, cx),
             _ => vec![self.plugins(&t, cx)],
         };
 

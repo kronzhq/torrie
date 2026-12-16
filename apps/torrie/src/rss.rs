@@ -4,8 +4,8 @@
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -24,6 +24,50 @@ pub struct Feed {
     pub url: String,
     /// Words every title must contain, in any case; empty takes every item.
     pub filter: String,
+    /// Keep the original first rule compatible with existing settings and RPC clients.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_rules: Vec<String>,
+}
+
+impl Feed {
+    pub fn rules(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.filter)
+            .chain(&self.additional_rules)
+            .map(String::as_str)
+            .filter(|rule| !rule.trim().is_empty())
+    }
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    pub changed: tokio::sync::Notify,
+    checks: Mutex<BTreeMap<String, Check>>,
+}
+
+enum Check {
+    Checking,
+    Finished(Instant, &'static str),
+}
+
+impl Monitor {
+    fn record(&self, url: &str, check: Check) {
+        self.checks.lock().unwrap().insert(url.to_owned(), check);
+    }
+
+    pub fn status(&self, url: &str) -> String {
+        match self.checks.lock().unwrap().get(url) {
+            None => "Waiting for first check".into(),
+            Some(Check::Checking) => "Checking…".into(),
+            Some(Check::Finished(at, state)) => {
+                let minutes = at.elapsed().as_secs() / 60;
+                if minutes == 0 {
+                    format!("{state} · Checked just now")
+                } else {
+                    format!("{state} · Checked {minutes} min ago")
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -53,30 +97,57 @@ pub async fn watch(engine: Arc<Engine>) {
     };
     let mut every = tokio::time::interval(EVERY);
     loop {
-        every.tick().await;
+        let scheduled = tokio::select! {
+            _ = every.tick() => true,
+            _ = engine.rss.changed.notified() => false,
+        };
         let s = engine.settings();
+        engine
+            .rss
+            .checks
+            .lock()
+            .unwrap()
+            .retain(|url, _| s.rss_feeds.iter().any(|f| f.url == *url));
         let mut changed = false;
         for feed in &s.rss_feeds {
-            let items = match fetch(&feed.url).await {
+            if !scheduled && engine.rss.checks.lock().unwrap().contains_key(&feed.url) {
+                continue;
+            }
+            engine.rss.record(&feed.url, Check::Checking);
+            let result = fetch(&feed.url).await;
+            // A subscription may have been edited or removed during the request.
+            let current = engine.settings();
+            let Some(feed) = current.rss_feeds.iter().find(|f| f.url == feed.url) else {
+                continue;
+            };
+            let items = match result {
                 Ok(items) => items,
                 Err(e) => {
+                    engine
+                        .rss
+                        .record(&feed.url, Check::Finished(Instant::now(), "Check failed"));
                     engine.report(format!("RSS feed {}: {e:#}", feed.url));
                     continue;
                 }
             };
+            let mut state = "Active";
             for link in pick(&mut seen, feed, &items) {
                 if let Err(e) = engine.enqueue(
                     AddTorrent::from_url(link.link),
                     link.title,
                     None,
-                    !s.start_added,
+                    !current.start_added,
                     false,
                     None,
                 ) {
+                    state = "Download failed";
                     seen.get_mut(&feed.url).unwrap().retain(|id| id != &link.id);
                     engine.report(format!("RSS: {e:#}"));
                 }
             }
+            engine
+                .rss
+                .record(&feed.url, Check::Finished(Instant::now(), state));
             changed = true;
         }
         // Forget feeds that were removed.
@@ -100,10 +171,9 @@ fn pick(seen: &mut Seen, feed: &Feed, items: &[Item]) -> Vec<Item> {
     let mut known: HashSet<String> = ids.iter().cloned().collect();
     let current: HashSet<_> = items.iter().map(|i| i.id.as_str()).collect();
     ids.retain(|id| !current.contains(id.as_str()));
-    let words: Vec<String> = feed
-        .filter
-        .split_whitespace()
-        .map(str::to_lowercase)
+    let rules: Vec<Vec<String>> = feed
+        .rules()
+        .map(|rule| rule.split_whitespace().map(str::to_lowercase).collect())
         .collect();
     let mut new = vec![];
     let mut present = HashSet::new();
@@ -115,7 +185,12 @@ fn pick(seen: &mut Seen, feed: &Feed, items: &[Item]) -> Vec<Item> {
             continue;
         }
         let title = it.title.to_lowercase();
-        if !first && words.iter().all(|w| title.contains(w)) {
+        if !first
+            && (rules.is_empty()
+                || rules
+                    .iter()
+                    .any(|words| words.iter().all(|w| title.contains(w))))
+        {
             new.push(Item {
                 id: it.id.clone(),
                 title: it.title.clone(),
@@ -149,6 +224,10 @@ fn parse(xml: &str) -> anyhow::Result<Vec<Item>> {
         ..Default::default()
     };
     let doc = roxmltree::Document::parse_with_options(xml, opts).context("not an RSS feed")?;
+    anyhow::ensure!(
+        matches!(doc.root_element().tag_name().name(), "rss" | "feed" | "RDF"),
+        "Expected RSS or Atom"
+    );
     let items = doc
         .descendants()
         .filter(|n| matches!(n.tag_name().name(), "item" | "entry"))
@@ -214,6 +293,7 @@ mod tests {
             <link href="https://x.org/a.torrent"/></entry></feed>"#;
         assert_eq!(parse(atom).unwrap()[0].link, "https://x.org/a.torrent");
         assert!(parse("not xml").is_err());
+        assert!(parse("<html/>").is_err());
     }
 
     #[test]
@@ -221,6 +301,7 @@ mod tests {
         let feed = Feed {
             url: "u".into(),
             filter: "show 1080P".into(),
+            ..Default::default()
         };
         let mut seen = Seen::new();
         let items = parse(RSS).unwrap();
@@ -233,6 +314,30 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].link, "https://x.org/1.torrent");
         assert!(pick(&mut seen, &feed, &next).is_empty(), "only once");
+    }
+
+    #[test]
+    fn subscriptions_keep_separate_history_and_match_any_rule_once() {
+        let legacy = r#"{"url":"https://example.org/a","filter":"SHOW 1080p"}"#;
+        let mut a: Feed = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&a).unwrap(), legacy);
+        a.additional_rules = vec!["1080P".into(), "other".into(), " ".into()];
+        let a: Feed = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        let b = Feed {
+            url: "https://example.org/b".into(),
+            filter: "720p show".into(),
+            ..Default::default()
+        };
+        let mut seen = Seen::new();
+        let items = parse(RSS).unwrap();
+        pick(&mut seen, &a, &[]);
+        pick(&mut seen, &b, &[]);
+        let matches = pick(&mut seen, &a, &items);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0], items[0]);
+        assert_eq!(matches[1], items[2]);
+        assert_eq!(pick(&mut seen, &b, &items), items[1..2]);
+        assert!(pick(&mut seen, &a, &items).is_empty());
     }
 
     #[test]
