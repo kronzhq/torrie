@@ -1,3 +1,6 @@
 /target
 .DS_Store
 .wrangler
+site/dist
+site/.astro
+node_modules

@@ -1,9 +1,8 @@
-// Static hosting for torrie.download on Cloudflare Workers. Deploy: cd site && bunx wrangler deploy
-// (rebuilds docs.html from docs/*.md first).
+// Static hosting for torrie.download on Cloudflare Workers. Deploy: cd site && bun run deploy
 {
   "name": "torrie-site",
   "compatibility_date": "2026-10-01",
-  "build": { "command": "uv run build.py" },
-  "assets": { "directory": "." },
+  "build": { "command": "bun run build" },
+  "assets": { "directory": "./dist" },
   "routes": [{ "pattern": "torrie.download", "custom_domain": true }]
 }

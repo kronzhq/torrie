@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="site/screenshots/main.png" alt="Torrie downloading a torrent with the Inspector open">
+  <img src="site/public/screenshots/main.png" alt="Torrie downloading a torrent with the Inspector open">
 </p>
 
 ---
@@ -44,11 +44,11 @@
 
 | | | |
 |---|---|---|
-| ![Downloading with the Inspector open](site/screenshots/downloading.png) | ![Seeding and paused transfers](site/screenshots/seeding.png) | ![Empty library](site/screenshots/empty.png) |
+| ![Downloading with the Inspector open](site/public/screenshots/downloading.png) | ![Seeding and paused transfers](site/public/screenshots/seeding.png) | ![Empty library](site/public/screenshots/empty.png) |
 
 ## Remote control
 
-<img src="site/screenshots/web-remote.jpg" width="240" align="right" alt="Web remote on a phone">
+<img src="site/public/screenshots/web-remote.jpg" width="240" align="right" alt="Web remote on a phone">
 
 Control Torrie from your phone, another computer, or your own apps and scripts.
 

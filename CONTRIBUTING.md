@@ -23,7 +23,7 @@ If a plugin is involved, attach its log from `~/Library/Application Support/Torr
    cargo fmt --all
    cargo clippy --all-targets   # no new warnings
    ```
-4. Keep the change focused. Add a test when you change logic, and update the docs in `site/docs/` if behaviour or settings change, then rebuild the website's copy with `uv run site/build.py`.
+4. Keep the change focused. Add a test when you change logic, and update the docs in `site/docs/` if behaviour or settings change; the website renders them at build time (`cd site && bun run dev` to preview).
 5. Open a pull request that says what changed and why.
 
 Many ideas don't need a change to Torrie at all and can be a [plugin](site/docs/plugins.md) instead.

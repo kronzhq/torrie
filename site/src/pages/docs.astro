@@ -1,0 +1,48 @@
+---
+import Layout from '../layouts/Layout.astro';
+import * as readme from '../../docs/README.md';
+import * as remote from '../../docs/remote-control.md';
+import * as plugins from '../../docs/plugins.md';
+
+// Each docs/*.md file becomes a section; its h1 starts a nav group, its h2s fill it.
+const pages = { 'README.md': readme, 'remote-control.md': remote, 'plugins.md': plugins };
+const REPO = 'https://github.com/kronzhq/torrie/blob/main/site/docs/';
+const anchors = Object.fromEntries(Object.entries(pages).map(([file, md]) => [file, md.getHeadings()[0].slug]));
+const nav = Object.values(pages).flatMap(md => md.getHeadings().filter(h => h.depth <= 2));
+
+// Links between the files become anchors on this page; other relative links point into the repo.
+const link = (html: string) => html.replace(/href="([^"]*)"/g, (all, href) => {
+  if (/^([a-z]+:|#)/.test(href)) return all;
+  const [file, hash] = href.split('#');
+  return `href="${file in anchors ? '#' + (hash || anchors[file]) : new URL(href, REPO)}"`;
+});
+const sections = await Promise.all(Object.values(pages).map(async md => link(await md.compiledContent())));
+---
+<Layout
+  title="Torrie Docs: Remote Control, API and Plugins"
+  description="Torrie's technical docs: the web remote, the JSON-RPC API, the Transmission protocol, plugin hooks, environment variables and the plugin protocol."
+  canonical="https://torrie.download/docs"
+>
+<Fragment slot="nav">
+  <a href="/#features">Features</a>
+  <a href="#remote-control">Remote</a>
+  <a href="#plugins">Plugins</a>
+  <a href="/docs">Docs</a>
+  <a href="https://github.com/kronzhq/torrie">GitHub</a>
+</Fragment>
+
+<div class="wrap docs">
+  <nav>
+    {nav.map(h => <a class={h.depth == 1 ? 'group' : undefined} href={`#${h.slug}`}>{h.text}</a>)}
+  </nav>
+  <main>
+    {sections.map(html => <section set:html={html} />)}
+  </main>
+</div>
+
+<footer>
+  <div class="wrap">
+    <p>Open source under the MIT license. Copyright 2026 <a href="https://kronz.xyz">Kronz</a>. Source on <a href="https://github.com/kronzhq/torrie">GitHub</a>.</p>
+  </div>
+</footer>
+</Layout>

@@ -1,0 +1,18 @@
+{
+  "name": "torrie-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "any-analytics": "^1.3.0",
+    "astro": "^7.5.2"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  }
+}
