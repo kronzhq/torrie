@@ -1092,7 +1092,7 @@ impl MainWindow {
                                 .h(px(30.))
                                 .top(px(self.filter_pill.value() * FILTER_STRIDE))
                                 .rounded(t.r_md())
-                                .bg(t.elevated)
+                                .bg(t.raised(t.elevated))
                                 .shadow(t.lift()),
                         )
                         .children(Filter::ALL.map(|f| self.filter_item(f, t, cx))),
@@ -1104,7 +1104,7 @@ impl MainWindow {
                     .m_3()
                     .p_3()
                     .rounded(t.r_lg())
-                    .bg(t.surface.opacity(0.7))
+                    .bg(t.raised(t.surface))
                     .border_1()
                     .border_color(t.border)
                     .shadow(t.lift())
@@ -1158,7 +1158,7 @@ impl MainWindow {
                                     .flex_none()
                                     .p_1()
                                     .rounded(t.r_sm())
-                                    .when(alt, |d| d.bg(t.elevated).shadow(t.lift()))
+                                    .when(alt, |d| d.bg(t.raised(t.elevated)).shadow(t.lift()))
                                     .when(!alt, |d| d.hover(|s| s.bg(t.hover)))
                                     .child(icon(
                                         "gauge",
@@ -1242,7 +1242,9 @@ impl MainWindow {
                     .flex_none()
                     .child(
                         icon_button("sort", "sort", t)
-                            .when(self.sort_menu, |d| d.bg(t.elevated).shadow(t.lift()))
+                            .when(self.sort_menu, |d| {
+                                d.bg(t.raised(t.elevated)).shadow(t.lift())
+                            })
                             .when(!self.sort_menu, |d| d.tooltip(tip("Sort By")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sort_menu = !this.sort_menu;
@@ -1267,7 +1269,9 @@ impl MainWindow {
             )
             .child(
                 icon_button("inspector", "panel", t)
-                    .when(self.inspector, |d| d.bg(t.elevated).shadow(t.lift()))
+                    .when(self.inspector, |d| {
+                        d.bg(t.raised(t.elevated)).shadow(t.lift())
+                    })
                     .tooltip(tip("Inspector ⌘I"))
                     .on_click(
                         cx.listener(|this, _, w, cx| {
@@ -1452,7 +1456,7 @@ impl MainWindow {
             .px_3()
             .py(px(10.))
             .rounded(t.r_lg())
-            .when(selected, |d| d.bg(t.elevated).shadow(t.lift()))
+            .when(selected, |d| d.bg(t.raised(t.elevated)).shadow(t.lift()))
             .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() == 2 {
@@ -1655,7 +1659,7 @@ impl MainWindow {
                                     .left(relative(self.tab_pill.value() / n))
                                     .w(relative(1.0 / n))
                                     .rounded(t.r_md())
-                                    .bg(t.surface)
+                                    .bg(t.raised(t.surface))
                                     .shadow(t.lift()),
                             )
                             .children(tabs.into_iter().enumerate().map(|(i, (tab, label))| {

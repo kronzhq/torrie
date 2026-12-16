@@ -213,16 +213,16 @@ const BUILTIN: [(&str, bool, [u32; 16]); 16] = [
         "Light",
         false,
         [
-            0xfcfcfd, 0xf1f2f5, 0xffffff, 0xf3f4f7, 0xeceef2, 0xe6e8ed, 0xd4d8df, 0x14161b,
-            0x525865, 0x646c7b, 0x5c4dff, 0x185bff, 0x0b7a51, 0x8e6400, 0x666c77, 0xd01e23,
+            0xf7f9fc, 0xedf1f7, 0xffffff, 0xeff4fb, 0xe1e8f3, 0xd5deeb, 0xb6c3d5, 0x142139,
+            0x394960, 0x52617a, 0x5141d6, 0x1155cb, 0x086744, 0x805400, 0x566176, 0xb62335,
         ],
     ),
     (
         "Dark",
         true,
         [
-            0x0f1115, 0x17191f, 0x14161b, 0x1a1d24, 0x20232b, 0x22262e, 0x30353f, 0xe8eaef,
-            0xa7adb7, 0x89919e, 0x8f82ff, 0x5b9dff, 0x3ddc97, 0xf5b544, 0x8b919e, 0xff6b6b,
+            0x12151d, 0x191d27, 0x1e222d, 0x242a37, 0x303748, 0x343c4c, 0x465268, 0xf4f7ff,
+            0xc0cada, 0xa2aec4, 0xb2a5ff, 0x82baff, 0x58e3aa, 0xffc565, 0xa6b1c6, 0xff949a,
         ],
     ),
     (
@@ -612,15 +612,59 @@ impl Theme {
         }
     }
 
-    /// A 1px drop shadow that makes buttons and cards sit slightly raised; stronger on dark themes.
+    // Shade toward the other surface so the bevel stays inside the palette's contrast range.
+    pub fn raised(&self, face: Hsla) -> gpui::Background {
+        let other = if face == self.surface {
+            self.elevated
+        } else {
+            self.surface
+        };
+        let edge = face.blend(other.opacity(0.38));
+        if face.l > edge.l {
+            bevel(face, edge)
+        } else {
+            bevel(edge, face)
+        }
+    }
+
+    // Shade away from the label at both the resting and hovered ends of the gradient.
+    fn accent_edge(&self) -> Hsla {
+        let light = if self.on_accent() == gpui::white() {
+            gpui::black()
+        } else {
+            gpui::white()
+        };
+        self.accent.blend(light.opacity(0.12))
+    }
+
+    /// Labels need extra contrast on a wash of their own color.
+    fn pill_ink(&self, color: Hsla) -> Hsla {
+        let tint = self.tint(color);
+        let mut ink = color;
+        for _ in 0..12 {
+            if [self.surface, self.bg, self.elevated]
+                .iter()
+                .all(|bg| contrast(ink, bg.blend(tint)) >= 4.5)
+            {
+                break;
+            }
+            ink = ink.blend(self.text.opacity(0.1));
+        }
+        ink
+    }
+
+    /// A tight contact shadow and a soft falloff under raised controls.
     pub fn lift(&self) -> Vec<BoxShadow> {
-        let color = gpui::black().opacity(if self.dark { 0.45 } else { 0.08 });
-        vec![BoxShadow {
-            color,
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(2.),
+        let shadow = |offset, blur, opacity| BoxShadow {
+            color: Hsla::from(rgb(0x060e20)).opacity(opacity),
+            offset: point(px(0.), px(offset)),
+            blur_radius: px(blur),
             spread_radius: px(0.),
-        }]
+        };
+        vec![
+            shadow(1., 1., if self.dark { 0.48 } else { 0.15 }),
+            shadow(2., 5., if self.dark { 0.24 } else { 0.08 }),
+        ]
     }
 
     /// Controls inside a padded container (concentric with `r_lg` around a ~2px inset).
@@ -760,16 +804,20 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, t: &Theme) -> Stateful<
         .child(icon(name, px(15.), t.muted))
 }
 
+fn bevel(top: Hsla, bottom: Hsla) -> gpui::Background {
+    linear_gradient(
+        180.,
+        linear_color_stop(top, 0.),
+        linear_color_stop(bottom, 1.),
+    )
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     t: &Theme,
     primary: bool,
 ) -> Stateful<Div> {
-    let shade = |c: Hsla, dl: f32| Hsla {
-        l: (c.l + dl).clamp(0.0, 1.0),
-        ..c
-    };
     let el = div()
         .id(id)
         .flex()
@@ -786,22 +834,23 @@ pub fn button(
         .font_weight(gpui::FontWeight::MEDIUM)
         .child(label.into());
     if primary {
-        let (accent, top) = (t.accent, shade(t.accent, 0.06));
-        // Lit from above: lighter top fading to the accent, with a darker rim. Hover flattens it.
-        el.bg(linear_gradient(
-            180.,
-            linear_color_stop(top, 0.),
-            linear_color_stop(accent, 1.),
-        ))
-        .border_color(shade(accent, -0.12))
-        .text_color(t.on_accent())
-        .hover(move |s| s.bg(top))
+        let (accent, edge) = (t.accent, t.accent_edge());
+        let (top, bottom) = if accent.l > edge.l {
+            (accent, edge)
+        } else {
+            (edge, accent)
+        };
+        el.bg(bevel(top, bottom))
+            .border_color(bottom.blend(gpui::black().opacity(0.16)))
+            .text_color(t.on_accent())
+            .hover(move |s| s.bg(edge))
+            .active(move |s| s.bg(bevel(bottom, top)).shadow_none())
     } else {
-        let hover = t.border_strong;
-        el.bg(t.elevated)
+        el.bg(t.raised(t.elevated))
             .border_color(t.border_strong)
             .text_color(t.text)
-            .hover(move |s| s.bg(hover))
+            .hover(|s| s.bg(t.hover))
+            .active(|s| s.bg(t.elevated).shadow_none())
     }
 }
 
@@ -835,7 +884,7 @@ pub fn checkbox(id: impl Into<ElementId>, on: bool, t: &Theme) -> Stateful<Div> 
         .justify_center()
         .rounded(t.r_sm())
         .border_1()
-        .border_color(if on { t.accent } else { t.border_strong })
+        .border_color(if on { t.accent } else { t.faint })
         .when(on, |d| {
             d.bg(t.accent)
                 .shadow(t.lift())
@@ -1197,8 +1246,8 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla, t: &Theme) -> Div {
         .py(px(1.))
         .rounded_full()
         .bg(t.tint(color))
-        .text_color(color)
-        .text_size(px(10.5))
+        .text_color(t.pill_ink(color))
+        .text_size(px(11.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .child(label.into())
 }
@@ -1258,6 +1307,32 @@ mod tests {
             vec![1.0, 0.0]
         );
         assert_eq!(buckets(&[true, false, false, true], 2), vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn tinted_labels_and_button_shading_are_readable() {
+        for (name, dark, c) in BUILTIN {
+            let mut t = palette(dark, c);
+            for color in [t.down, t.up, t.checking, t.paused, t.error, t.accent] {
+                for bg in [t.surface, t.bg, t.elevated] {
+                    assert!(
+                        contrast(t.pill_ink(color), bg.blend(t.tint(color))) >= 4.5,
+                        "{name} pill"
+                    );
+                }
+            }
+            assert!(
+                contrast(t.on_accent(), t.accent_edge()) >= 4.5,
+                "{name} button"
+            );
+            for a in ACCENTS {
+                t.set_accent(Rgba::try_from(a).unwrap().into());
+                assert!(
+                    contrast(t.on_accent(), t.accent_edge()) >= 4.5,
+                    "{name} {a} button"
+                );
+            }
+        }
     }
 
     #[test]

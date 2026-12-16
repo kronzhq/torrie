@@ -26,6 +26,7 @@ import Layout from '../layouts/Layout.astro';
 
 <main>
 <div class="hero">
+  <canvas class="dither" aria-hidden="true"></canvas>
   <h1>BitTorrent, <em>simplified.</em></h1>
   <p>Torrie is a fast, open-source BitTorrent client for macOS.</p>
   <div class="actions">
@@ -202,6 +203,7 @@ import Layout from '../layouts/Layout.astro';
 </section>
 
 <section class="cta">
+  <canvas class="dither" aria-hidden="true"></canvas>
   <div class="wrap">
     <img src="/icon.png" alt="">
     <h2>Ready when you are.</h2>
@@ -234,6 +236,21 @@ import Layout from '../layouts/Layout.astro';
     cv.width = w * r; cv.height = h * r; g.scale(r, r);
     draw((x, y, w, h, c) => { g.fillStyle = c; g.fillRect(x, y, w, h); }, w, h);
   }
+  // Fade the cloud banks into a field of pixels using the app's ordered thresholds.
+  // Paint only on size changes, independently of the live transfer preview.
+  const sky = new ResizeObserver(entries => {
+    for (const { target } of entries) paint(target, (rect, w, h) => {
+      const color = css(target, '--accent');
+      for (let y = 0; y * 4 < h; y++) {
+        const density = 16 * (y * 4 / h) ** 1.5;
+        for (let x = 0; x * 4 < w; x++) {
+          if (BAYER[y % 4][x % 4] + 0.5 < density) rect(x * 4, y * 4, 2, 2, color);
+        }
+      }
+    });
+  });
+  document.querySelectorAll('.dither').forEach(el => sky.observe(el));
+
   // progress_bar: the leading edge fades out over 6 columns.
   const bar = (cv, f) => paint(cv, (rect, w, h) => {
     const [c, track] = [css(cv, '--c'), css(cv, '--elevated')], cols = Math.floor((w + 1) / 3), filled = Math.round(cols * f);

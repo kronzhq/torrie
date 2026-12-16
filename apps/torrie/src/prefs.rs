@@ -1310,7 +1310,7 @@ impl Preferences {
                                 ))
                                 .w(relative(1.0 / APPEARANCE_MODES.len() as f32))
                                 .rounded(t.r_md())
-                                .bg(t.surface)
+                                .bg(t.raised(t.surface))
                                 .shadow(t.lift()),
                         )
                         .children(APPEARANCE_MODES.into_iter().enumerate().map(
@@ -2379,7 +2379,7 @@ impl Render for Preferences {
                                     .left(relative(self.tab_pill.value() / TABS.len() as f32))
                                     .w(relative(1.0 / TABS.len() as f32))
                                     .rounded(t.r_md())
-                                    .bg(t.surface)
+                                    .bg(t.raised(t.surface))
                                     .shadow(t.lift()),
                             )
                             .children(TABS.iter().enumerate().map(|(i, &label)| {
