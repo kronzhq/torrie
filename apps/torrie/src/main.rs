@@ -1,4 +1,5 @@
 mod add;
+mod archive;
 #[cfg(test)]
 mod bench;
 mod create;
@@ -12,6 +13,7 @@ mod popover;
 mod prefs;
 mod rpc;
 mod rss;
+mod search;
 mod storage;
 mod stream;
 mod theme;
@@ -227,6 +229,13 @@ fn open_main(engine: &Arc<Engine>, urls: &Rc<mpsc::Receiver<String>>, cx: &mut A
 use engine::Engine;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--archive-search")) {
+        if let Err(e) = archive::run() {
+            eprintln!("Archive.org Search: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let engine = match Engine::start() {
         Ok(e) => Arc::new(e),
         Err(e) => {

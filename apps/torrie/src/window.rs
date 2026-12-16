@@ -672,15 +672,17 @@ impl MainWindow {
     }
 
     fn run_command(&mut self, a: &RunCommand, _: &mut Window, cx: &mut Context<Self>) {
-        let c = plugins::commands()
+        let Some((plugin, command)) = plugins::commands()
             .into_iter()
-            .find(|(p, c)| *p == a.plugin && c.id == a.command);
-        self.command(
-            a.plugin.clone(),
-            a.command.clone(),
-            c.is_some_and(|(_, c)| c.torrent),
-            cx,
-        );
+            .find(|(p, c)| *p == a.plugin && c.id == a.command)
+        else {
+            return;
+        };
+        if command.search {
+            crate::search::open(self.engine.clone(), plugin, command, cx);
+        } else {
+            self.command(plugin, command.id, command.torrent, cx);
+        }
     }
 
     /// Sends `command.run` to a plugin, with the selected transfer if `torrent`. Errors show in the window.

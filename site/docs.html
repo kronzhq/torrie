@@ -385,7 +385,7 @@
 </tr>
 <tr>
 <td><code>contributes.commands</code></td>
-<td><code>id</code>, <code>title</code>, and <code>"torrent": true</code> for commands that act on the selected transfer.</td>
+<td><code>id</code>, <code>title</code>, and <code>"torrent": true</code> for commands that act on the selected transfer. Use <code>"search": true</code> for a standalone search window. These options are mutually exclusive.</td>
 </tr>
 <tr>
 <td><code>contributes.panels</code></td>
@@ -462,7 +462,7 @@
 </tbody>
 </table>
 <h2 id="plugin-process">Plugin process</h2>
-<p>When a plugin with a <code>main</code> is on, Torrie starts that executable at launch, or when you switch the plugin on. It runs inside the plugin's folder with <code>TORRIE_SETTING_&lt;KEY&gt;</code> variables, and speaks the plugin protocol on stdin and stdout. Its stderr, and anything on stdout that isn't JSON, goes to its log. Changing one of its settings restarts it, and so does Reload in Settings → Plugins. When the plugin is switched off, it gets SIGTERM, then SIGKILL 5 seconds later. It should also exit when stdin closes, which happens when Torrie quits. If it exits on its own, Settings shows why, and Reload starts it again.</p>
+<p>When a plugin with a <code>main</code> is on, Torrie starts that executable at launch, or when you switch the plugin on. It runs inside the plugin's folder with <code>TORRIE_EXECUTABLE</code> pointing to the running Torrie binary and <code>TORRIE_SETTING_&lt;KEY&gt;</code> variables, and speaks the plugin protocol on stdin and stdout. Its stderr, and anything on stdout that isn't JSON, goes to its log. Changing one of its settings restarts it, and so does Reload in Settings → Plugins. When the plugin is switched off, it gets SIGTERM, then SIGKILL 5 seconds later. It should also exit when stdin closes, which happens when Torrie quits. If it exits on its own, Settings shows why, and Reload starts it again.</p>
 <p>Torrie sends it:</p>
 <table>
 <thead>
@@ -487,6 +487,12 @@
 <td>anything; an error shows in the window</td>
 </tr>
 <tr>
+<td><code>search.query</code></td>
+<td>request, 30 s</td>
+<td><code>{ "command": "archive", "query": "Big Buck Bunny" }</code></td>
+<td>up to 100 search results</td>
+</tr>
+<tr>
 <td><code>panel.render</code></td>
 <td>request, 5 s</td>
 <td><code>{ "panel": "media", "torrent": {…} }</code></td>
@@ -496,6 +502,7 @@
 </table>
 <p><code>torrent</code> is a transfer as <code>torrents.list</code> returns it. Every plugin process receives every event. A panel is rendered once a second while it's on show, so answer quickly; it's also rendered again after one of its buttons runs a command.</p>
 <p>The plugin process can call Torrie's API: the same methods, params and results as <a href="#remote-control">remote control</a> (<code>torrents.list</code>, <code>torrents.add</code>, <code>torrents.pause</code>, <code>torrents.resume</code>, <code>torrents.remove</code>, <code>settings.get</code>, <code>settings.set</code>), sent over stdout and answered on stdin. Remote control doesn't need to be on.</p>
+<p>Search commands receive <code>search.query</code> when the user submits a query. Return an array of objects with a nonempty <code>title</code>, a <code>url</code> (HTTPS torrent URL or BitTorrent v1 magnet), and optional <code>detail</code> text. Return an empty array for no matches. Torrie displays the results and only queues a transfer when the user clicks <strong>Add</strong>.</p>
 <p>A view is a JSON array of blocks. Unknown block types are skipped:</p>
 <table>
 <thead>
@@ -566,6 +573,7 @@ for line in sys.stdin:  # ends when Torrie quits
 <li>Plugins run as you, with your files and network, so only switch on ones you trust.</li>
 </ul>
 <h2 id="bundled-plugins">Bundled plugins</h2>
+<p>Enable <strong>Archive.org Search</strong> in <strong>Settings → Plugins</strong>, then choose <strong>Plugins → Archive.org Search…</strong> from the main window. Enter a title and press Return. The plugin sends the title words to Internet Archive and lists up to 50 matches with torrents, ordered by download count. Click <strong>Add</strong> to use your usual download and review settings. The <a href="https://github.com/kronzhq/torrie/blob/main/apps/torrie/src/archive.rs">Rust provider</a> ships with Torrie and uses macOS’s built-in curl.</p>
 <p><code>shortcuts</code> runs a Shortcut from the Shortcuts app on each finished download, with the download's file or folder as its input, so a Shortcut can move it to a NAS, add it to the TV app or message someone. It's off until you name a Shortcut in Settings → Plugins and switch it on.</p>
 <h2 id="recipes">Recipes</h2>
 <p>Each recipe is a folder in <code>plugins/</code> with these two files. <code>chmod +x</code> the script, then click Reload and switch the plugin on in Settings → Plugins. <code>$TR_TORRENT_DIR/$TR_TORRENT_NAME</code> is the downloaded file or folder.</p>

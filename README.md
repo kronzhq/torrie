@@ -32,6 +32,7 @@
 - **Speed limits** with an alternative set you can schedule by time and weekday
 - **Watch while downloading**: play video and audio in IINA, VLC or your default player
 - **Menu bar item** with live speeds, and opening at login
+- **Torrent search** via the bundled Archive.org Search plugin (enable in Settings → Plugins)
 - **Plugins**: add menu commands, Inspector tabs and settings, or run scripts when a download finishes ([guide](site/docs/plugins.md))
 - **Web remote**: manage downloads from any browser on your phone or another computer ([how](#remote-control))
 - **Remote control**: an API for your own apps and scripts ([guide](site/docs/remote-control.md))

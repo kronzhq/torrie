@@ -50,7 +50,7 @@ Plugins start **off** when they're installed, and again when they're updated. Sw
 | `hooks` | Event → executable. |
 | `timeout` | Seconds a hook may run (default 60, max 3600). |
 | `main` | The plugin process's executable. Commands and panels need one. |
-| `contributes.commands` | `id`, `title`, and `"torrent": true` for commands that act on the selected transfer. |
+| `contributes.commands` | `id`, `title`, and `"torrent": true` for commands that act on the selected transfer. Use `"search": true` for a standalone search window. These options are mutually exclusive. |
 | `contributes.panels` | `id`, `title`. |
 | `contributes.settings` | `key`, `title`, `description`, `type` (`string`, the default, or `boolean` or `folder`), and `default`. |
 
@@ -80,7 +80,7 @@ A hook runs inside its plugin's folder with the event name as its argument. It g
 
 ## Plugin process
 
-When a plugin with a `main` is on, Torrie starts that executable at launch, or when you switch the plugin on. It runs inside the plugin's folder with `TORRIE_SETTING_<KEY>` variables, and speaks the plugin protocol on stdin and stdout. Its stderr, and anything on stdout that isn't JSON, goes to its log. Changing one of its settings restarts it, and so does Reload in Settings → Plugins. When the plugin is switched off, it gets SIGTERM, then SIGKILL 5 seconds later. It should also exit when stdin closes, which happens when Torrie quits. If it exits on its own, Settings shows why, and Reload starts it again.
+When a plugin with a `main` is on, Torrie starts that executable at launch, or when you switch the plugin on. It runs inside the plugin's folder with `TORRIE_EXECUTABLE` pointing to the running Torrie binary and `TORRIE_SETTING_<KEY>` variables, and speaks the plugin protocol on stdin and stdout. Its stderr, and anything on stdout that isn't JSON, goes to its log. Changing one of its settings restarts it, and so does Reload in Settings → Plugins. When the plugin is switched off, it gets SIGTERM, then SIGKILL 5 seconds later. It should also exit when stdin closes, which happens when Torrie quits. If it exits on its own, Settings shows why, and Reload starts it again.
 
 Torrie sends it:
 
@@ -88,11 +88,14 @@ Torrie sends it:
 |---|---|---|---|
 | `event` | notification | `{ "event": "torrent-done", "torrent": {…} }` | none |
 | `command.run` | request, 60 s | `{ "command": "rename", "torrent": {…} }` (`torrent` is `null` unless the command has `"torrent": true`) | anything; an error shows in the window |
+| `search.query` | request, 30 s | `{ "command": "archive", "query": "Big Buck Bunny" }` | up to 100 search results |
 | `panel.render` | request, 5 s | `{ "panel": "media", "torrent": {…} }` | a view |
 
 `torrent` is a transfer as `torrents.list` returns it. Every plugin process receives every event. A panel is rendered once a second while it's on show, so answer quickly; it's also rendered again after one of its buttons runs a command.
 
 The plugin process can call Torrie's API: the same methods, params and results as [remote control](remote-control.md) (`torrents.list`, `torrents.add`, `torrents.pause`, `torrents.resume`, `torrents.remove`, `settings.get`, `settings.set`), sent over stdout and answered on stdin. Remote control doesn't need to be on.
+
+Search commands receive `search.query` when the user submits a query. Return an array of objects with a nonempty `title`, a `url` (HTTPS torrent URL or BitTorrent v1 magnet), and optional `detail` text. Return an empty array for no matches. Torrie displays the results and only queues a transfer when the user clicks **Add**.
 
 A view is a JSON array of blocks. Unknown block types are skipped:
 
@@ -158,6 +161,8 @@ The `url` must be https, and the package at most 50 MB. GitHub's source zips wor
 - Plugins run as you, with your files and network, so only switch on ones you trust.
 
 ## Bundled plugins
+
+Enable **Archive.org Search** in **Settings → Plugins**, then choose **Plugins → Archive.org Search…** from the main window. Enter a title and press Return. The plugin sends the title words to Internet Archive and lists up to 50 matches with torrents, ordered by download count. Click **Add** to use your usual download and review settings. The [Rust provider](https://github.com/kronzhq/torrie/blob/main/apps/torrie/src/archive.rs) ships with Torrie and uses macOS’s built-in curl.
 
 `shortcuts` runs a Shortcut from the Shortcuts app on each finished download, with the download's file or folder as its input, so a Shortcut can move it to a NAS, add it to the TV app or message someone. It's off until you name a Shortcut in Settings → Plugins and switch it on.
 

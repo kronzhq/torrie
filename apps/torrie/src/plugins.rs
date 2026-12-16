@@ -115,7 +115,7 @@ pub struct Contributes {
     pub settings: Vec<Setting>,
 }
 
-/// An item in the Plugins menu. Choosing it sends `command.run` to the plugin process.
+/// An item in the Plugins menu. Search commands open a query window.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Command {
     pub id: String,
@@ -123,6 +123,9 @@ pub struct Command {
     /// Acts on the selected transfer, which the request carries.
     #[serde(default)]
     pub torrent: bool,
+    /// Opens a standalone window that sends search.query requests.
+    #[serde(default)]
+    pub search: bool,
 }
 
 /// An Inspector tab. While it's on show, Torrie sends `panel.render` once a second and draws the view it gets back.
@@ -197,13 +200,21 @@ fn log_path(id: &str) -> PathBuf {
     dir().join(format!("{id}.log"))
 }
 
-/// Plugins Torrie ships, off until switched on: folder, manifest, hook file name and hook.
-const SEEDED: [(&str, &str, &str, &str); 1] = [(
-    "shortcuts",
-    include_str!("../assets/plugins/shortcuts/plugin.json"),
-    "shortcuts.sh",
-    include_str!("../assets/plugins/shortcuts/shortcuts.sh"),
-)];
+/// Plugins Torrie ships, off until switched on: folder, manifest, executable name and contents.
+const SEEDED: [(&str, &str, &str, &str); 2] = [
+    (
+        "search",
+        include_str!("../assets/plugins/search/plugin.json"),
+        "search.sh",
+        include_str!("../assets/plugins/search/search.sh"),
+    ),
+    (
+        "shortcuts",
+        include_str!("../assets/plugins/shortcuts/plugin.json"),
+        "shortcuts.sh",
+        include_str!("../assets/plugins/shortcuts/shortcuts.sh"),
+    ),
+];
 
 /// Adds each shipped plugin once, so ones added in an update appear and ones you delete stay gone.
 /// `plugins/.seeded` lists the ids already added.
@@ -337,6 +348,10 @@ fn parse(json: &[u8]) -> anyhow::Result<Manifest> {
         );
     }
     let c = &m.contributes;
+    ensure!(
+        !c.commands.iter().any(|cmd| cmd.search && cmd.torrent),
+        "Search commands cannot require a selected torrent"
+    );
     let mut keys = std::collections::HashSet::new();
     for key in c.commands.iter().map(|x| x.id.as_str()) {
         ensure!(
@@ -733,6 +748,7 @@ fn start(p: Plugin, s: &Settings, api: Api) -> anyhow::Result<()> {
         f.into()
     });
     let mut child = command(&main, &p, s)
+        .env("TORRIE_EXECUTABLE", std::env::current_exe()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log)
@@ -1183,6 +1199,22 @@ mod tests {
         assert_eq!(
             torrent_dir(Path::new("/dl/"), "movie.mkv").as_os_str(),
             "/dl"
+        );
+    }
+
+    #[test]
+    fn bundled_search_is_a_standalone_command() {
+        let (_, json, file, _) = SEEDED.iter().find(|entry| entry.0 == "search").unwrap();
+        let manifest = parse(json.as_bytes()).unwrap();
+        assert_eq!(manifest.main.as_deref(), Some(*file));
+        let command = &manifest.contributes.commands[0];
+        assert!(command.search && !command.torrent);
+        assert!(
+            parse(
+                json.replace(r#""search": true"#, r#""search": true, "torrent": true"#)
+                    .as_bytes()
+            )
+            .is_err()
         );
     }
 

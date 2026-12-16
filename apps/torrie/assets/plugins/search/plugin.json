@@ -1,0 +1,13 @@
+{
+  "id": "search",
+  "name": "Archive.org Search",
+  "version": "1.0.1",
+  "description": "Find torrents on Internet Archive.",
+  "author": "Torrie",
+  "main": "search.sh",
+  "contributes": {
+    "commands": [
+      { "id": "archive", "title": "Archive.org Search…", "search": true }
+    ]
+  }
+}
